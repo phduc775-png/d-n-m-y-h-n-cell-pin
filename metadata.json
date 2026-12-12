@@ -1,0 +1,6 @@
+{
+  "name": "A123 WeldStudio - Máy Hàn Cell 1S3P STM32G031",
+  "description": "Công cụ thiết kế thông số hàn điểm 1S3P A123, chẩn đoán MOSFET onboard mạch SMOK Thallo S (STM32G031G8U6) cấp nguồn 5V Type-C, mô phỏng màn hình ST7735 và xuất firmware Arduino hoàn chỉnh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

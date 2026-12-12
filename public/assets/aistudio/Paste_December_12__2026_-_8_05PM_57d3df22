@@ -1,0 +1,2892 @@
+/*
+ * ============================================================================
+ * SMOK Thallo S (HPT-M512A / STM32G031G8U6)
+ * MODERN HUD + STARTUP (KHUNG 3 NHÁY -> W 3 NHÁY -> XX -> IDLE) + BIN PARITY
+ * + ĐO NỘI TRỞ PIN PA5 (SỤT ÁP: xx mohm | HỒI ÁP: -xx mohm)
+ * ============================================================================
+ * Cài đặt Arduino IDE:
+ *   - Board: Generic STM32G0xx -> STM32G031G8Ux
+ *   - Upload: STM32CubeProgrammer (SWD, Connect: Under Reset, Reset: Hardware)
+ *   - U(S)ART support: Disabled (none)
+ *   - Thư viện: Tự tích hợp MiniST7735 + Font 5x7 (chỉ cần SPI, EEPROM, IWatchdog sẵn trong core)
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <EEPROM.h>
+#include <IWatchdog.h>
+
+// ----------------------------------------------------------------------------
+// 1. CHÂN PHẦN CỨNG THỰC TẾ
+// ----------------------------------------------------------------------------
+#define PIN_BTN_FIRE   PA2
+#define PIN_BTN_LEFT   PA0
+#define PIN_BTN_RIGHT  PA12
+#define PIN_LCD_BL     PA11
+
+#define TFT_MOSI       PB5
+#define TFT_SCK        PB3
+#define TFT_DC         PB4
+#define TFT_CS         PB6
+#define TFT_RST        PB7
+
+constexpr uint8_t PIN_ADC_VBAT   = PA5;
+constexpr uint8_t PIN_ADC_PA6    = PA6;
+constexpr uint8_t PIN_OHM_SINK   = PA7;
+constexpr uint8_t PIN_OHM_BIAS   = PA8;
+constexpr uint8_t PIN_ADC_PB0    = PB0;
+constexpr uint8_t PIN_ADC_NTC    = PB1;
+
+constexpr uint8_t PIN_USB_VBUS   = PA3;
+constexpr uint8_t PIN_CHG_STAT   = PC6;
+constexpr uint8_t PIN_PWR_LATCH  = PA15;
+constexpr uint8_t PIN_AUX_PA4    = PA4;
+constexpr uint8_t PIN_USB_MIRROR = PB8;
+constexpr uint8_t PIN_PWM_FIRE   = PA1;
+
+// ----------------------------------------------------------------------------
+// 2. THÔNG SỐ HIỆU CHUẨN, GIỚI HẠN & TIMING HIỆU ỨNG
+// ----------------------------------------------------------------------------
+constexpr uint32_t VREF_MV             = 3000;
+constexpr uint32_t SCALE_VBAT          = 1474;
+constexpr uint32_t SCALE_OHM_AB        = 954;
+constexpr uint32_t SCALE_NTC           = 732;
+constexpr uint32_t R_SHUNT_MOHM        = 10000;
+constexpr int32_t  R_TRACE_OFFSET      = 50;
+constexpr int32_t  MIN_DIFF_MV         = 200;
+
+constexpr int32_t  MIN_NORM_MOHM       = 140;
+constexpr int32_t  MIN_MAX_MOHM        = 95;
+constexpr int32_t  MAX_SAFE_MOHM       = 2600;
+
+constexpr uint8_t  NORM_BOOST_W        = 65;
+constexpr uint8_t  NORM_HOLD_DEF_W     = 45;
+constexpr uint8_t  NORM_HOLD_MIN_W     = 20;
+constexpr uint8_t  NORM_HOLD_MAX_W     = 55;
+
+constexpr uint8_t  MAX_BOOST_W         = 80;
+constexpr uint8_t  MAX_HOLD_DEF_W      = 50;
+constexpr uint8_t  MAX_HOLD_MIN_W      = 30;
+constexpr uint8_t  MAX_HOLD_MAX_W      = 60;
+
+constexpr uint32_t BOOST_TIME_MS       = 5000;
+
+constexpr uint16_t VBAT_START_MIN      = 3150;
+constexpr uint16_t VBAT_LOAD_MIN_NORM  = 2850;
+constexpr uint16_t VBAT_LOAD_MIN_MAX   = 2700;
+constexpr uint16_t VBAT_IDLE_SHUTDOWN  = 2850;
+constexpr uint8_t  TEMP_LOCK_C         = 60;
+constexpr uint8_t  TEMP_UNLOCK_C       = 50;
+
+constexpr uint32_t DEBOUNCE_MS         = 15;
+constexpr uint32_t COMBO_WINDOW_MS     = 55;
+constexpr uint32_t REPEAT_DELAY_MS     = 340;
+constexpr uint32_t REPEAT_RATE_MS      = 75;
+constexpr uint32_t ALERT_DURATION_MS   = 1500;
+constexpr uint32_t FLASH_SAVE_DELAY_MS = 2500;
+
+// Timing trình tự Startup & Shutdown 10s
+constexpr uint32_t IDLE_OFF_TIMEOUT_MS = 10000; // 10s không dùng -> tắt
+constexpr uint32_t ST1_BORDER_MS       = 500;   // Viền bo tròn nháy 3 cái (0.5s)
+constexpr uint32_t ST2_W_BLINK_MS      = 500;   // Chữ 'W' nháy 3 cái (0.5s)
+constexpr uint32_t ST3_XX_FADE_MS      = 500;   // Số Watt (XX) sáng lên (0.5s) -> vô Idle
+
+constexpr uint32_t SD1_SHOW_OFF_MS     = 300;   // Thay xxW bằng OFF (0.3s)
+constexpr uint32_t SD2_BORDER_MS        = 500;   // Tối màn + viền nháy 3 cái (0.5s) -> ngủ / sạc AOD
+constexpr uint32_t AOD_FADE_MS          = 700;   // Hiệu ứng mờ sáng dần / tắt dần (0.7s) qua PWM đèn nền
+constexpr uint32_t AOD_UNPLUG_HOLD_MS   = 5000;  // Giữ đứng cột sạc hiện tại 5s sau khi rút USB rồi mới tối dần
+constexpr uint32_t AOD_BREATH_PERIOD_MS = 2200;  // Chu kỳ nháy chậm mượt cột 10% hiện tại (eeeEEeeeEE)
+constexpr uint16_t AOD_FULL_MV          = 4200;  // Ngưỡng đầy pin 4.2x V -> chốt 100% & dừng nháy AOD
+constexpr uint16_t AOD_FULL_HYST_MV     = 50;    // Độ trễ tụt áp (vd 4150 mV) mới cho phép nháy sạc lại
+constexpr uint32_t ROTATE_HOLD_MS       = 1500;  // Giữ đồng thời PA0 + PA12 1.5s để xoay màn hình 180 độ
+constexpr uint32_t GUIDE_SLIDE_MS       = 700;   // Hiệu ứng trượt ra / tụt vào hướng dẫn nút (0.7s)
+constexpr uint32_t GUIDE_HOLD_MS        = 1000;  // Giữ im màn hình hướng dẫn nút (1.0s)
+
+constexpr uint8_t  BL_ACTIVE_LEVEL      = 220;
+constexpr uint8_t  BL_SHUTDOWN_DIM      = 140;
+constexpr uint8_t  BL_AOD_LEVEL         = 200;
+constexpr uint32_t CFG_MAGIC            = 0x534D4B35UL;
+constexpr uint8_t  SMART_WATT_DEF       = 1;
+constexpr uint8_t  SETTING_COUNT        = 11;
+constexpr uint32_t SETTINGS_IDLE_EXIT_MS = 60000;
+constexpr uint32_t SETTINGS_SAVE_HOLD_MS = 1500;
+
+static const uint16_t NTC_TABLE_0_TO_121C[122] = {
+  33170, 31500, 29920, 28420, 27020, 25690, 24430, 23250, 22120, 21060,
+  20060, 19110, 18210, 17360, 16550, 15790, 15060, 14380, 13720, 13110,
+  12520, 11960, 11430, 10930, 10450, 10000,  9560,  9150,  8760,  8390,
+   8030,  7700,  7380,  7070,  6780,  6500,  6240,  5990,  5750,  5520,
+   5300,  5090,  4890,  4700,  4520,  4350,  4180,  4020,  3870,  3720,
+   3580,  3450,  3320,  3200,  3080,  2970,  2860,  2760,  2660,  2560,
+   2480,  2390,  2300,  2220,  2140,  2070,  2000,  1930,  1860,  1800,
+   1740,  1680,  1620,  1570,  1520,  1470,  1420,  1370,  1330,  1280,
+   1240,  1200,  1160,  1120,  1090,  1050,  1020,   990,   960,   930,
+    900,   870,   840,   820,   790,   770,   740,   720,   700,   680,
+    660,   640,   620,   600,   580,   570,   550,   530,   520,   500,
+    490,   470,   460,   450,   440,   430,   420,   410,   400,   390,
+    340,   340
+};
+
+constexpr uint16_t C_BG       = 0x0000;
+constexpr uint16_t C_PANEL    = 0x10A3;
+constexpr uint16_t C_BORDER   = 0x31A7;
+constexpr uint16_t C_WHITE    = 0xFFFF;
+constexpr uint16_t C_MUTED    = 0x8430;
+constexpr uint16_t C_AOD_GRAY = 0x94B2;
+constexpr uint16_t C_CYAN     = 0x07FF;
+constexpr uint16_t C_GREEN    = 0x07E8;
+constexpr uint16_t C_AMBER    = 0xFD20;
+constexpr uint16_t C_RED      = 0xF8A4;
+constexpr uint16_t C_MAGENTA  = 0xF81F;
+constexpr uint16_t C_YELLOW   = 0xFFE0;
+
+// ----------------------------------------------------------------------------
+// 3. DRIVER MÀN HÌNH CUSTOM MINI-ST7735S + FONT 5x7 (BỎ ADAFRUIT_GFX / ST7735)
+// ----------------------------------------------------------------------------
+constexpr uint8_t INITR_MINI160x80_PLUGIN = 0x06;
+
+static const uint8_t FONT_5X7[95][5] = {
+  {0x00, 0x00, 0x00, 0x00, 0x00}, // ' '
+  {0x00, 0x00, 0x5F, 0x00, 0x00}, // '!'
+  {0x00, 0x07, 0x00, 0x07, 0x00}, // '"'
+  {0x14, 0x7F, 0x14, 0x7F, 0x14}, // '#'
+  {0x24, 0x2A, 0x7F, 0x2A, 0x12}, // '$'
+  {0x23, 0x13, 0x08, 0x64, 0x62}, // '%'
+  {0x36, 0x49, 0x56, 0x20, 0x50}, // '&'
+  {0x00, 0x08, 0x07, 0x03, 0x00}, // apostrophe
+  {0x00, 0x1C, 0x22, 0x41, 0x00}, // '('
+  {0x00, 0x41, 0x22, 0x1C, 0x00}, // ')'
+  {0x2A, 0x1C, 0x7F, 0x1C, 0x2A}, // '*'
+  {0x08, 0x08, 0x3E, 0x08, 0x08}, // '+'
+  {0x00, 0x80, 0x70, 0x30, 0x00}, // ','
+  {0x08, 0x08, 0x08, 0x08, 0x08}, // '-'
+  {0x00, 0x60, 0x60, 0x00, 0x00}, // '.'
+  {0x20, 0x10, 0x08, 0x04, 0x02}, // '/'
+  {0x3E, 0x51, 0x49, 0x45, 0x3E}, // '0'
+  {0x00, 0x42, 0x7F, 0x40, 0x00}, // '1'
+  {0x72, 0x49, 0x49, 0x49, 0x46}, // '2'
+  {0x21, 0x41, 0x49, 0x4D, 0x33}, // '3'
+  {0x18, 0x14, 0x12, 0x7F, 0x10}, // '4'
+  {0x27, 0x45, 0x45, 0x45, 0x39}, // '5'
+  {0x3C, 0x4A, 0x49, 0x49, 0x31}, // '6'
+  {0x41, 0x21, 0x11, 0x09, 0x07}, // '7'
+  {0x36, 0x49, 0x49, 0x49, 0x36}, // '8'
+  {0x46, 0x49, 0x49, 0x29, 0x1E}, // '9'
+  {0x00, 0x00, 0x14, 0x00, 0x00}, // ':'
+  {0x00, 0x40, 0x34, 0x00, 0x00}, // ';'
+  {0x00, 0x08, 0x14, 0x22, 0x41}, // '<'
+  {0x14, 0x14, 0x14, 0x14, 0x14}, // '='
+  {0x00, 0x41, 0x22, 0x14, 0x08}, // '>'
+  {0x02, 0x01, 0x59, 0x09, 0x06}, // '?'
+  {0x3E, 0x41, 0x5D, 0x59, 0x4E}, // '@'
+  {0x7C, 0x12, 0x11, 0x12, 0x7C}, // 'A'
+  {0x7F, 0x49, 0x49, 0x49, 0x36}, // 'B'
+  {0x3E, 0x41, 0x41, 0x41, 0x22}, // 'C'
+  {0x7F, 0x41, 0x41, 0x41, 0x3E}, // 'D'
+  {0x7F, 0x49, 0x49, 0x49, 0x41}, // 'E'
+  {0x7F, 0x09, 0x09, 0x09, 0x01}, // 'F'
+  {0x3E, 0x41, 0x41, 0x51, 0x73}, // 'G'
+  {0x7F, 0x08, 0x08, 0x08, 0x7F}, // 'H'
+  {0x00, 0x41, 0x7F, 0x41, 0x00}, // 'I'
+  {0x20, 0x40, 0x41, 0x3F, 0x01}, // 'J'
+  {0x7F, 0x08, 0x14, 0x22, 0x41}, // 'K'
+  {0x7F, 0x40, 0x40, 0x40, 0x40}, // 'L'
+  {0x7F, 0x02, 0x1C, 0x02, 0x7F}, // 'M'
+  {0x7F, 0x04, 0x08, 0x10, 0x7F}, // 'N'
+  {0x3E, 0x41, 0x41, 0x41, 0x3E}, // 'O'
+  {0x7F, 0x09, 0x09, 0x09, 0x06}, // 'P'
+  {0x3E, 0x41, 0x51, 0x21, 0x5E}, // 'Q'
+  {0x7F, 0x09, 0x19, 0x29, 0x46}, // 'R'
+  {0x26, 0x49, 0x49, 0x49, 0x32}, // 'S'
+  {0x03, 0x01, 0x7F, 0x01, 0x03}, // 'T'
+  {0x3F, 0x40, 0x40, 0x40, 0x3F}, // 'U'
+  {0x1F, 0x20, 0x40, 0x20, 0x1F}, // 'V'
+  {0x3F, 0x40, 0x38, 0x40, 0x3F}, // 'W'
+  {0x63, 0x14, 0x08, 0x14, 0x63}, // 'X'
+  {0x03, 0x04, 0x78, 0x04, 0x03}, // 'Y'
+  {0x61, 0x59, 0x49, 0x4D, 0x43}, // 'Z'
+  {0x00, 0x7F, 0x41, 0x41, 0x41}, // '['
+  {0x02, 0x04, 0x08, 0x10, 0x20}, // backslash
+  {0x00, 0x41, 0x41, 0x41, 0x7F}, // ']'
+  {0x04, 0x02, 0x01, 0x02, 0x04}, // '^'
+  {0x40, 0x40, 0x40, 0x40, 0x40}, // '_'
+  {0x00, 0x03, 0x07, 0x08, 0x00}, // backtick
+  {0x20, 0x54, 0x54, 0x38, 0x40}, // 'a'
+  {0x7F, 0x28, 0x44, 0x44, 0x38}, // 'b'
+  {0x38, 0x44, 0x44, 0x44, 0x28}, // 'c'
+  {0x38, 0x44, 0x44, 0x28, 0x7F}, // 'd'
+  {0x38, 0x54, 0x54, 0x54, 0x18}, // 'e'
+  {0x00, 0x08, 0x7E, 0x09, 0x02}, // 'f'
+  {0x18, 0xA4, 0xA4, 0x9C, 0x78}, // 'g'
+  {0x7F, 0x08, 0x04, 0x04, 0x78}, // 'h'
+  {0x00, 0x44, 0x7D, 0x40, 0x00}, // 'i'
+  {0x20, 0x40, 0x40, 0x3D, 0x00}, // 'j'
+  {0x7F, 0x10, 0x28, 0x44, 0x00}, // 'k'
+  {0x00, 0x41, 0x7F, 0x40, 0x00}, // 'l'
+  {0x7C, 0x04, 0x78, 0x04, 0x78}, // 'm'
+  {0x7C, 0x08, 0x04, 0x04, 0x78}, // 'n'
+  {0x38, 0x44, 0x44, 0x44, 0x38}, // 'o'
+  {0xFC, 0x18, 0x24, 0x24, 0x18}, // 'p'
+  {0x18, 0x24, 0x24, 0x18, 0xFC}, // 'q'
+  {0x7C, 0x08, 0x04, 0x04, 0x08}, // 'r'
+  {0x48, 0x54, 0x54, 0x54, 0x24}, // 's'
+  {0x04, 0x04, 0x3F, 0x44, 0x24}, // 't'
+  {0x3C, 0x40, 0x40, 0x20, 0x7C}, // 'u'
+  {0x1C, 0x20, 0x40, 0x20, 0x1C}, // 'v'
+  {0x3C, 0x40, 0x30, 0x40, 0x3C}, // 'w'
+  {0x44, 0x28, 0x10, 0x28, 0x44}, // 'x'
+  {0x4C, 0x90, 0x90, 0x90, 0x7C}, // 'y'
+  {0x44, 0x64, 0x54, 0x4C, 0x44}, // 'z'
+  {0x00, 0x08, 0x36, 0x41, 0x00}, // '{'
+  {0x00, 0x00, 0x77, 0x00, 0x00}, // '|'
+  {0x00, 0x41, 0x36, 0x08, 0x00}, // '}'
+  {0x02, 0x01, 0x02, 0x04, 0x02}  // '~'
+};
+
+static const uint8_t ST7735_INIT_CMDS[] = {
+  0x01, 0x80, 150,
+  0x11, 0x80, 255,
+  0xB1, 0x83, 0x01, 0x2C, 0x2D, 10,
+  0xB2, 0x03, 0x01, 0x2C, 0x2D,
+  0xB3, 0x06, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D,
+  0xB4, 0x01, 0x07,
+  0xC0, 0x83, 0xA2, 0x02, 0x84, 10,
+  0xC1, 0x01, 0xC5,
+  0xC2, 0x02, 0x0A, 0x00,
+  0xC3, 0x02, 0x8A, 0x2A,
+  0xC4, 0x02, 0x8A, 0xEE,
+  0xC5, 0x01, 0x0E,
+  0x20, 0x00,
+  0x36, 0x01, 0xC8,
+  0x3A, 0x81, 0x05, 10,
+  0x21, 0x00,
+  0x2A, 0x04, 0x00, 0x00, 0x00, 0x4F,
+  0x2B, 0x04, 0x00, 0x00, 0x00, 0x9F,
+  0xE0, 0x10, 0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10,
+  0xE1, 0x10, 0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10,
+  0x13, 0x80, 10,
+  0x29, 0x80, 100
+};
+
+class MiniST7735 {
+  int16_t _cs, _dc, _rst;
+  uint32_t _spiFreq = 16000000UL;
+  int16_t _width = 80, _height = 160;
+  uint8_t _xstart = 26, _ystart = 1;
+  int16_t _cursorX = 0, _cursorY = 0;
+  uint8_t _textSize = 1;
+  uint16_t _fg = 0xFFFF, _bg = 0x0000;
+  bool _useBg = false;
+
+  void startWrite() {
+    SPI.beginTransaction(SPISettings(_spiFreq, MSBFIRST, SPI_MODE0));
+    digitalWrite(_cs, LOW);
+  }
+  void endWrite() {
+    digitalWrite(_cs, HIGH);
+    SPI.endTransaction();
+  }
+  void sendCommand(uint8_t cmd, const uint8_t *args, uint8_t n) {
+    startWrite();
+    digitalWrite(_dc, LOW);
+    SPI.transfer(cmd);
+    digitalWrite(_dc, HIGH);
+    for (uint8_t i = 0; i < n; i++) SPI.transfer(args[i]);
+    endWrite();
+  }
+  void setAddrWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    uint16_t x0 = x + _xstart, x1 = x0 + w - 1;
+    uint16_t y0 = y + _ystart, y1 = y0 + h - 1;
+    digitalWrite(_dc, LOW);
+    SPI.transfer(0x2A);
+    digitalWrite(_dc, HIGH);
+    SPI.transfer((uint8_t)(x0 >> 8)); SPI.transfer((uint8_t)(x0 & 0xFF));
+    SPI.transfer((uint8_t)(x1 >> 8)); SPI.transfer((uint8_t)(x1 & 0xFF));
+    digitalWrite(_dc, LOW);
+    SPI.transfer(0x2B);
+    digitalWrite(_dc, HIGH);
+    SPI.transfer((uint8_t)(y0 >> 8)); SPI.transfer((uint8_t)(y0 & 0xFF));
+    SPI.transfer((uint8_t)(y1 >> 8)); SPI.transfer((uint8_t)(y1 & 0xFF));
+    digitalWrite(_dc, LOW);
+    SPI.transfer(0x2C);
+    digitalWrite(_dc, HIGH);
+  }
+  void writeColorRepeat(uint16_t color, uint32_t count) {
+    uint8_t hi = (uint8_t)(color >> 8);
+    uint8_t lo = (uint8_t)(color & 0xFF);
+    uint8_t buf[64];
+    while (count > 0) {
+      uint32_t n = (count > 32UL) ? 32UL : count;
+      for (uint32_t k = 0; k < n; k++) {
+        buf[k * 2] = hi;
+        buf[k * 2 + 1] = lo;
+      }
+      SPI.transfer(buf, (size_t)(n * 2));
+      count -= n;
+    }
+  }
+  void writePixel(int16_t x, int16_t y, uint16_t color) {
+    if (x < 0 || x >= _width || y < 0 || y >= _height) return;
+    setAddrWindow((uint16_t)x, (uint16_t)y, 1, 1);
+    SPI.transfer((uint8_t)(color >> 8));
+    SPI.transfer((uint8_t)(color & 0xFF));
+  }
+  void writeFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+    if (x >= _width || y >= _height || w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > _width) w = _width - x;
+    if (y + h > _height) h = _height - y;
+    if (w <= 0 || h <= 0) return;
+    setAddrWindow((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h);
+    writeColorRepeat(color, (uint32_t)w * (uint32_t)h);
+  }
+  void drawCircleHelper(int16_t x0, int16_t y0, int16_t r, uint8_t cornername, uint16_t color) {
+    int16_t f = 1 - r, ddF_x = 1, ddF_y = -2 * r, x = 0, y = r;
+    while (x < y) {
+      if (f >= 0) { y--; ddF_y += 2; f += ddF_y; }
+      x++; ddF_x += 2; f += ddF_x;
+      if (cornername & 0x4) { writePixel(x0 + x, y0 + y, color); writePixel(x0 + y, y0 + x, color); }
+      if (cornername & 0x2) { writePixel(x0 + x, y0 - y, color); writePixel(x0 + y, y0 - x, color); }
+      if (cornername & 0x8) { writePixel(x0 - y, y0 + x, color); writePixel(x0 - x, y0 + y, color); }
+      if (cornername & 0x1) { writePixel(x0 - y, y0 - x, color); writePixel(x0 - x, y0 - y, color); }
+    }
+  }
+  void fillCircleHelper(int16_t x0, int16_t y0, int16_t r, uint8_t corners, int16_t delta, uint16_t color) {
+    int16_t f = 1 - r, ddF_x = 1, ddF_y = -2 * r, x = 0, y = r, px = 0, py = r;
+    int16_t d = delta + 1;
+    while (x < y) {
+      if (f >= 0) { y--; ddF_y += 2; f += ddF_y; }
+      x++; ddF_x += 2; f += ddF_x;
+      if (x < y + 1) {
+        if (corners & 1) writeFillRect(x0 + x, y0 - y, 1, 2 * y + d, color);
+        if (corners & 2) writeFillRect(x0 - x, y0 - y, 1, 2 * y + d, color);
+      }
+      if (y != py) {
+        if (corners & 1) writeFillRect(x0 + py, y0 - px, 1, 2 * px + d, color);
+        if (corners & 2) writeFillRect(x0 - py, y0 - px, 1, 2 * px + d, color);
+        py = y;
+      }
+      px = x;
+    }
+  }
+  void drawGlyph(int16_t x, int16_t y, uint8_t c) {
+    if (x >= _width || y >= _height || (x + 6 * _textSize - 1) < 0 || (y + 8 * _textSize - 1) < 0) return;
+    uint8_t idx = (c >= 0x20 && c <= 0x7E) ? (uint8_t)(c - 0x20) : 0;
+    startWrite();
+    if (_useBg && _textSize <= 3 && x >= 0 && y >= 0 && (x + 6 * _textSize) <= _width && (y + 8 * _textSize) <= _height) {
+      uint8_t s = _textSize;
+      uint8_t fHi = (uint8_t)(_fg >> 8), fLo = (uint8_t)(_fg & 0xFF);
+      uint8_t bHi = (uint8_t)(_bg >> 8), bLo = (uint8_t)(_bg & 0xFF);
+      uint8_t rowBuf[36];
+      setAddrWindow((uint16_t)x, (uint16_t)y, (uint16_t)(6 * s), (uint16_t)(8 * s));
+      for (uint8_t j = 0; j < 8; j++) {
+        uint8_t mask = (uint8_t)(1U << j);
+        for (uint8_t r = 0; r < s; r++) {
+          uint8_t p = 0;
+          for (uint8_t i = 0; i < 6; i++) {
+            bool lit = (i < 5) && ((FONT_5X7[idx][i] & mask) != 0);
+            uint8_t hi = lit ? fHi : bHi;
+            uint8_t lo = lit ? fLo : bLo;
+            for (uint8_t cpx = 0; cpx < s; cpx++) {
+              rowBuf[p++] = hi;
+              rowBuf[p++] = lo;
+            }
+          }
+          SPI.transfer(rowBuf, (size_t)p);
+        }
+      }
+      endWrite();
+      return;
+    }
+    for (int8_t i = 0; i < 5; i++) {
+      uint8_t line = FONT_5X7[idx][i];
+      for (int8_t j = 0; j < 8; j++, line >>= 1) {
+        if (line & 1) {
+          if (_textSize == 1) writePixel(x + i, y + j, _fg);
+          else writeFillRect(x + i * _textSize, y + j * _textSize, _textSize, _textSize, _fg);
+        } else if (_useBg) {
+          if (_textSize == 1) writePixel(x + i, y + j, _bg);
+          else writeFillRect(x + i * _textSize, y + j * _textSize, _textSize, _textSize, _bg);
+        }
+      }
+    }
+    if (_useBg) {
+      if (_textSize == 1) writeFillRect(x + 5, y, 1, 8, _bg);
+      else writeFillRect(x + 5 * _textSize, y, _textSize, 8 * _textSize, _bg);
+    }
+    endWrite();
+  }
+  void writeChar(uint8_t c) {
+    if (c == '\n') { _cursorX = 0; _cursorY += _textSize * 8; return; }
+    if (c == '\r') return;
+    drawGlyph(_cursorX, _cursorY, c);
+    _cursorX += _textSize * 6;
+  }
+
+public:
+  MiniST7735(int16_t cs, int16_t dc, int16_t rst) : _cs(cs), _dc(dc), _rst(rst) {}
+
+  void setSPISpeed(uint32_t freq) { _spiFreq = freq; }
+
+  void initR(uint8_t option) {
+    (void)option;
+    pinMode(_dc, OUTPUT); digitalWrite(_dc, HIGH);
+    pinMode(_cs, OUTPUT); digitalWrite(_cs, HIGH);
+    SPI.begin();
+    pinMode(_dc, OUTPUT);
+    pinMode(_cs, OUTPUT);
+    if (_rst >= 0) {
+      pinMode(_rst, OUTPUT);
+      digitalWrite(_rst, HIGH); delay(100);
+      digitalWrite(_rst, LOW);  delay(100);
+      digitalWrite(_rst, HIGH); delay(200);
+    }
+    const uint8_t *p = ST7735_INIT_CMDS;
+    for (uint8_t k = 0; k < 22; k++) {
+      uint8_t cmd = *p++;
+      uint8_t flags = *p++;
+      uint8_t n = flags & 0x7F;
+      sendCommand(cmd, p, n);
+      p += n;
+      if (flags & 0x80) {
+        uint8_t ms = *p++;
+        delay(ms == 255 ? 500 : ms);
+      }
+    }
+    setRotation(0);
+  }
+
+  void setRotation(uint8_t m) {
+    uint8_t r = m & 3;
+    uint8_t madctl = 0xA8;
+    if (r == 0)      { madctl = 0xC8; _width = 80;  _height = 160; _xstart = 26; _ystart = 1;  }
+    else if (r == 1) { madctl = 0xA8; _width = 160; _height = 80;  _xstart = 1;  _ystart = 26; }
+    else if (r == 2) { madctl = 0x08; _width = 80;  _height = 160; _xstart = 26; _ystart = 1;  }
+    else             { madctl = 0x68; _width = 160; _height = 80;  _xstart = 1;  _ystart = 26; }
+    sendCommand(0x36, &madctl, 1);
+  }
+
+  void enableSleep(bool enable) {
+    sendCommand(enable ? 0x10 : 0x11, nullptr, 0);
+    delay(5);
+  }
+
+  void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+    startWrite();
+    writeFillRect(x, y, w, h, color);
+    endWrite();
+  }
+  void fillScreen(uint16_t color) { fillRect(0, 0, _width, _height, color); }
+  void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) { fillRect(x, y, w, 1, color); }
+  void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) { fillRect(x, y, 1, h, color); }
+  void drawRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+    startWrite();
+    writeFillRect(x, y, w, 1, color);
+    writeFillRect(x, y + h - 1, w, 1, color);
+    writeFillRect(x, y, 1, h, color);
+    writeFillRect(x + w - 1, y, 1, h, color);
+    endWrite();
+  }
+  void drawRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
+    int16_t maxR = ((w < h) ? w : h) / 2;
+    if (r > maxR) r = maxR;
+    startWrite();
+    writeFillRect(x + r, y, w - 2 * r, 1, color);
+    writeFillRect(x + r, y + h - 1, w - 2 * r, 1, color);
+    writeFillRect(x, y + r, 1, h - 2 * r, color);
+    writeFillRect(x + w - 1, y + r, 1, h - 2 * r, color);
+    drawCircleHelper(x + r, y + r, r, 1, color);
+    drawCircleHelper(x + w - r - 1, y + r, r, 2, color);
+    drawCircleHelper(x + w - r - 1, y + h - r - 1, r, 4, color);
+    drawCircleHelper(x + r, y + h - r - 1, r, 8, color);
+    endWrite();
+  }
+  void fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
+    int16_t maxR = ((w < h) ? w : h) / 2;
+    if (r > maxR) r = maxR;
+    startWrite();
+    writeFillRect(x + r, y, w - 2 * r, h, color);
+    fillCircleHelper(x + w - r - 1, y + r, r, 1, h - 2 * r - 1, color);
+    fillCircleHelper(x + r, y + r, r, 2, h - 2 * r - 1, color);
+    endWrite();
+  }
+  void fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint16_t color) {
+    int16_t t;
+    if (y0 > y1) { t = y0; y0 = y1; y1 = t; t = x0; x0 = x1; x1 = t; }
+    if (y1 > y2) { t = y1; y1 = y2; y2 = t; t = x1; x1 = x2; x2 = t; }
+    if (y0 > y1) { t = y0; y0 = y1; y1 = t; t = x0; x0 = x1; x1 = t; }
+    startWrite();
+    if (y0 == y2) {
+      int16_t a = x0, b = x0;
+      if (x1 < a) a = x1; else if (x1 > b) b = x1;
+      if (x2 < a) a = x2; else if (x2 > b) b = x2;
+      writeFillRect(a, y0, b - a + 1, 1, color);
+      endWrite();
+      return;
+    }
+    int16_t dx01 = x1 - x0, dy01 = y1 - y0;
+    int16_t dx02 = x2 - x0, dy02 = y2 - y0;
+    int16_t dx12 = x2 - x1, dy12 = y2 - y1;
+    int32_t sa = 0, sb = 0;
+    int16_t last = (y1 == y2) ? y1 : (y1 - 1);
+    int16_t y = y0;
+    for (; y <= last; y++) {
+      int16_t a = x0 + sa / dy01, b = x0 + sb / dy02;
+      sa += dx01; sb += dx02;
+      if (a > b) { t = a; a = b; b = t; }
+      writeFillRect(a, y, b - a + 1, 1, color);
+    }
+    sa = (int32_t)dx12 * (y - y1);
+    sb = (int32_t)dx02 * (y - y0);
+    for (; y <= y2; y++) {
+      int16_t a = x1 + sa / dy12, b = x0 + sb / dy02;
+      sa += dx12; sb += dx02;
+      if (a > b) { t = a; a = b; b = t; }
+      writeFillRect(a, y, b - a + 1, 1, color);
+    }
+    endWrite();
+  }
+
+  void setCursor(int16_t x, int16_t y) { _cursorX = x; _cursorY = y; }
+  void setTextSize(uint8_t s) { _textSize = (s < 1) ? 1 : s; }
+  void setTextColor(uint16_t fg) { _fg = fg; _useBg = false; }
+  void setTextColor(uint16_t fg, uint16_t bg) { _fg = fg; _bg = bg; _useBg = true; }
+
+  void print(char c) { writeChar((uint8_t)c); }
+  void print(const char *s) { while (s && *s) writeChar((uint8_t)*s++); }
+  void print(unsigned long v) {
+    char buf[11];
+    uint8_t i = 0;
+    do { buf[i++] = (char)('0' + (v % 10UL)); v /= 10UL; } while (v > 0);
+    while (i > 0) writeChar((uint8_t)buf[--i]);
+  }
+  void print(long v) {
+    if (v < 0) {
+      writeChar('-');
+      print((unsigned long)(0UL - (unsigned long)v));
+    } else {
+      print((unsigned long)v);
+    }
+  }
+  void print(int v) { print((long)v); }
+  void print(unsigned int v) { print((unsigned long)v); }
+};
+
+// ----------------------------------------------------------------------------
+// 4. CÁC MÁY TRẠNG THÁI TÁCH BIỆT HOÀN TOÀN
+// ----------------------------------------------------------------------------
+MiniST7735 tft = MiniST7735(TFT_CS, TFT_DC, TFT_RST);
+HardwareTimer *tim2Fire = nullptr;
+
+enum WorkMode : uint8_t { MODE_NORM = 0, MODE_MAX = 1 };
+
+enum SystemState : uint8_t {
+  SYS_STARTUP = 0,
+  SYS_ACTIVE,
+  SYS_SHUTDOWN,
+  SYS_SLEEP,
+  SYS_CHARGING_AOD,    // Màn hình báo sạc Always-On Display tách biệt hoàn toàn (luôn cố định rotation 1)
+  SYS_ROTATE_GUIDE,    // Màn hướng dẫn nút 2 chiều trượt ra 0.7s -> giữ 1.0s -> tụt vào 0.7s
+  SYS_SETTINGS         // Giao diện cài đặt hệ thống (giữ 1 nút lúc rút USB rồi cắm Type-C)
+};
+
+enum StartupPhase : uint8_t {
+  ST_BORDER_BLINK = 0, // 0.5s: Khung viền bo tròn nháy 3 cái
+  ST_BLINK_W_UNIT,     // 0.5s: Chữ 'W' nháy 3 cái và giữ sáng
+  ST_FADE_XX           // 0.5s: Số Watt (XX) sáng lên -> vô Idle
+};
+
+enum ShutdownPhase : uint8_t {
+  SD_SHOW_OFF = 0,     // 0.3s: Thay xxW bằng OFF
+  SD_BORDER_BLINK      // 0.5s: Tối màn, viền nháy 3 cái -> ngủ hoặc sạc AOD
+};
+
+enum AodPhase : uint8_t {
+  AOD_FADE_IN = 0,     // 0.7s: Mờ sáng dần mượt bằng PWM đèn nền PA11
+  AOD_STEADY,          // Giữ sáng AOD + cột 10% hiện tại nháy thở chậm mượt
+  AOD_UNPLUG_HOLD,     // Rút USB: dừng nháy cột hiện tại, giữ yên 5s
+  AOD_FADE_OUT         // 0.7s: Mờ tắt dần mượt bằng PWM đèn nền -> SYS_SLEEP
+};
+
+enum GuidePhase : uint8_t {
+  GUIDE_SLIDE_OUT = 0, // 0.7s: Trượt từ cạnh nút ra
+  GUIDE_HOLD,          // 1.0s: Giữ im cho người dùng nhìn vị trí nút + / -
+  GUIDE_SLIDE_IN       // 0.7s: Tụt vào cạnh nút -> trở về HUD chính
+};
+
+enum CoilStatus : uint8_t {
+  COIL_OPEN  = 0,
+  COIL_SHORT = 1,
+  COIL_OVER  = 2,
+  COIL_OK    = 3
+};
+
+enum AdjState : uint8_t {
+  ADJ_IDLE = 0,
+  ADJ_PENDING_SINGLE,
+  ADJ_SINGLE_HOLD,
+  ADJ_BOTH_HOLD,       // Đang giữ PA0 + PA12: nhả <1.5s = NORM<->MAX, giữ >=1.5s = Xoay 180°
+  ADJ_WAIT_BOTH_RELEASE
+};
+
+struct PersistConfig {
+  uint32_t magic;
+  uint8_t  workMode;
+  uint8_t  normHoldW;
+  uint8_t  maxHoldW;
+  uint8_t  rightHand;      // 1 = Tay phải (mặc định, rotation 3), 0 = Tay trái (rotation 1)
+  uint16_t aodFullMv;      // 4150..4280 mV
+  uint16_t aodFullHystMv;  // 20..120 mV
+  uint16_t idleOffSec;     // 5..60 s
+  uint8_t  boostTenths;    // 10..80 (1.0s..8.0s)
+  uint8_t  normBoostW;     // 30..75 W
+  uint8_t  maxBoostW;      // 40..90 W
+  uint8_t  tempLockC;      // 50..70 C
+  uint8_t  smartWatt;      // 1 = BAT Smart Auto-Watt, 0 = TAT
+  uint8_t  checksum;
+};
+
+struct DebouncedBtn {
+  uint8_t  pin;
+  bool     rawLast = false;
+  bool     stable = false;
+  uint32_t rawChangeMs = 0;
+  bool     pressedEdge = false;
+};
+
+struct IirFilter {
+  int32_t sum = 0, avg = 0;
+  bool init = false;
+  int32_t update(int32_t sample, uint8_t shift) {
+    if (!init) { sum = sample << shift; avg = sample; init = true; }
+    else { sum = sum - avg + sample; avg = sum >> shift; }
+    return avg;
+  }
+};
+
+DebouncedBtn btnFire{PIN_BTN_FIRE}, btnLeft{PIN_BTN_LEFT}, btnRight{PIN_BTN_RIGHT};
+IirFilter fltVbat, fltNtc;
+PersistConfig savedFlashCfg{};
+
+struct HudState {
+  SystemState   sysState       = SYS_STARTUP;
+  StartupPhase  stPhase        = ST_BORDER_BLINK;
+  ShutdownPhase sdPhase        = SD_SHOW_OFF;
+  AodPhase      aodPhase       = AOD_FADE_IN;
+  GuidePhase    guidePhase     = GUIDE_SLIDE_OUT;
+  uint32_t      phaseStartMs        = 0;
+  int8_t        animStepLast        = -1;
+  uint32_t      lastFadeDrawMs      = 0;
+  uint8_t       aodStartBl          = 0;
+  uint8_t       aodBlLast           = 0;
+  uint8_t       aodSegLast          = 0;
+  uint8_t       aodTierLast         = 2;
+  uint8_t       aodSegPctLast       = 100;
+  uint32_t      aodFadeDurMs        = AOD_FADE_MS;
+  uint32_t      aodBreathStartMs    = 0;
+  uint32_t      aodLastBreathDrawMs = 0;
+  bool          aodFull             = false;
+  uint8_t       guidePrevW          = 0;
+
+  WorkMode      workMode       = MODE_NORM;
+  bool          rightHand      = true;  // Mặc định chiều màn & nút cho người thuận tay phải
+  bool          firing         = false;
+
+  uint8_t       normHoldW      = NORM_HOLD_DEF_W;
+  uint8_t       maxHoldW       = MAX_HOLD_DEF_W;
+  uint8_t       activeDuty     = 0;
+
+  uint16_t      aodFullMv      = AOD_FULL_MV;
+  uint16_t      aodFullHystMv  = AOD_FULL_HYST_MV;
+  uint32_t      idleOffMs      = IDLE_OFF_TIMEOUT_MS;
+  uint32_t      boostTimeMs    = BOOST_TIME_MS;
+  uint8_t       normBoostW     = NORM_BOOST_W;
+  uint8_t       maxBoostW      = MAX_BOOST_W;
+  uint8_t       tempLockC      = TEMP_LOCK_C;
+  bool          smartWatt      = (SMART_WATT_DEF != 0);
+  int32_t       smartLastOhm   = -1;
+
+  bool          usbWasUnplugged = true;
+  uint32_t      usbLowSinceMs   = 0;
+  bool          setupArmValid   = false;
+  bool          entryHoldLock   = false;
+  bool          setupWaitRelease = false;
+  uint8_t       setupIdx        = 0;
+  uint8_t       setupScroll     = 0;
+  bool          setupEditing    = false;
+  bool          setupConfirmReset = false;
+  uint32_t      setupFireDownMs = 0;
+  uint32_t      setupAdjRepeatMs = 0;
+  int8_t        setupAdjLastDir = 0;
+  bool          setupNeedRedraw = false;
+
+  uint32_t      fireStartMs    = 0;
+  uint32_t      lastOhmCheckMs = 0;
+  uint32_t      lastActivityMs = 0;
+
+  bool          cfgDirty       = false;
+  uint32_t      lastCfgEditMs  = 0;
+
+  uint16_t      vBatMv         = 0;
+  uint8_t       battPct        = 0;
+  uint8_t       tempC          = 25;
+  bool          overheatLock   = false;
+
+  int32_t       coilMilliOhm   = -1;
+  bool          usbPresent     = false;
+  bool          chargingActive = false;
+
+  uint32_t      estPowerMw     = 0;
+  uint32_t      estCurrentMa   = 0;
+
+  // Đo nội trở pin từ PA5 (chỉ tính độ sụt áp & hồi áp theo dòng tải)
+  bool          batIrValid     = false;
+  uint16_t      vBatBaseMv     = 0;     // Mốc V_BAT lúc bắt đầu đốt
+  uint16_t      vBatStopMv     = 0;     // Mốc V_BAT lúc dừng đốt để tính hồi áp
+  uint32_t      irRefCurrentMa = 0;     // Dòng tải tham chiếu (mA)
+  int32_t       batIrMohm      = 0;     // >0: sụt áp (xx mohm) | <0: hồi áp (-xx mohm)
+
+  char          footerMsg[17]  = "READY (FIRE)";
+
+  bool          alertActive    = false;
+  uint32_t      alertUntilMs   = 0;
+
+  bool          dirtyTop       = true;
+  bool          dirtyHero      = true;
+  bool          dirtyBar       = true;
+  bool          dirtyFooter    = true;
+} g;
+
+bool mustReleaseFire = false;
+AdjState adjState = ADJ_IDLE;
+int8_t adjPendingDir = 0;
+uint32_t adjTimerMs = 0;
+
+// ----------------------------------------------------------------------------
+// 4. LƯU / NẠP FLASH (EEPROM EMULATION STM32G031)
+// ----------------------------------------------------------------------------
+uint8_t calcCfgChecksum(const PersistConfig &c) {
+  uint8_t sum = c.workMode ^ c.normHoldW ^ c.maxHoldW ^ c.rightHand ^
+                (uint8_t)(c.aodFullMv & 0xFF) ^ (uint8_t)(c.aodFullMv >> 8) ^
+                (uint8_t)(c.aodFullHystMv & 0xFF) ^ (uint8_t)(c.aodFullHystMv >> 8) ^
+                (uint8_t)(c.idleOffSec & 0xFF) ^ (uint8_t)(c.idleOffSec >> 8) ^
+                c.boostTenths ^ c.normBoostW ^ c.maxBoostW ^ c.tempLockC ^ c.smartWatt ^ 0x5A;
+  return sum;
+}
+
+void applyFactorySettingsDefaults() {
+  g.workMode      = MODE_NORM;
+  g.normHoldW     = NORM_HOLD_DEF_W;
+  g.maxHoldW      = MAX_HOLD_DEF_W;
+  g.rightHand     = true;
+  g.aodFullMv     = AOD_FULL_MV;
+  g.aodFullHystMv = AOD_FULL_HYST_MV;
+  g.idleOffMs     = IDLE_OFF_TIMEOUT_MS;
+  g.boostTimeMs   = BOOST_TIME_MS;
+  g.normBoostW    = NORM_BOOST_W;
+  g.maxBoostW     = MAX_BOOST_W;
+  g.tempLockC     = TEMP_LOCK_C;
+  g.smartWatt     = (SMART_WATT_DEF != 0);
+  g.smartLastOhm  = -1;
+}
+
+PersistConfig buildCurrentPersistConfig() {
+  PersistConfig cfg{};
+  cfg.magic         = CFG_MAGIC;
+  cfg.workMode      = (uint8_t)g.workMode;
+  cfg.normHoldW     = g.normHoldW;
+  cfg.maxHoldW      = g.maxHoldW;
+  cfg.rightHand     = g.rightHand ? 1 : 0;
+  cfg.aodFullMv     = g.aodFullMv;
+  cfg.aodFullHystMv = g.aodFullHystMv;
+  cfg.idleOffSec    = (uint16_t)(g.idleOffMs / 1000UL);
+  cfg.boostTenths   = (uint8_t)(g.boostTimeMs / 100UL);
+  cfg.normBoostW    = g.normBoostW;
+  cfg.maxBoostW     = g.maxBoostW;
+  cfg.tempLockC     = g.tempLockC;
+  cfg.smartWatt     = g.smartWatt ? 1 : 0;
+  cfg.checksum      = calcCfgChecksum(cfg);
+  return cfg;
+}
+
+void loadConfigFromFlash() {
+  PersistConfig cfg{};
+  EEPROM.get(0, cfg);
+  bool valid = (cfg.magic == CFG_MAGIC) &&
+               (cfg.checksum == calcCfgChecksum(cfg)) &&
+               (cfg.workMode <= MODE_MAX) &&
+               (cfg.normHoldW >= NORM_HOLD_MIN_W && cfg.normHoldW <= NORM_HOLD_MAX_W) &&
+               (cfg.maxHoldW >= MAX_HOLD_MIN_W && cfg.maxHoldW <= MAX_HOLD_MAX_W) &&
+               (cfg.rightHand <= 1) &&
+               (cfg.aodFullMv >= 4150 && cfg.aodFullMv <= 4280) &&
+               (cfg.aodFullHystMv >= 20 && cfg.aodFullHystMv <= 120) &&
+               (cfg.idleOffSec >= 5 && cfg.idleOffSec <= 60) &&
+               (cfg.boostTenths >= 10 && cfg.boostTenths <= 80) &&
+               (cfg.normBoostW >= 30 && cfg.normBoostW <= 75) &&
+               (cfg.maxBoostW >= 40 && cfg.maxBoostW <= 90) &&
+               (cfg.tempLockC >= 50 && cfg.tempLockC <= 70) &&
+               (cfg.smartWatt <= 1);
+
+  if (valid) {
+    g.workMode      = (WorkMode)cfg.workMode;
+    g.normHoldW     = cfg.normHoldW;
+    g.maxHoldW      = cfg.maxHoldW;
+    g.rightHand     = (cfg.rightHand != 0);
+    g.aodFullMv     = cfg.aodFullMv;
+    g.aodFullHystMv = cfg.aodFullHystMv;
+    g.idleOffMs     = (uint32_t)cfg.idleOffSec * 1000UL;
+    g.boostTimeMs   = (uint32_t)cfg.boostTenths * 100UL;
+    g.normBoostW    = cfg.normBoostW;
+    g.maxBoostW     = cfg.maxBoostW;
+    g.tempLockC     = cfg.tempLockC;
+    g.smartWatt     = (cfg.smartWatt != 0);
+    savedFlashCfg   = cfg;
+  } else {
+    applyFactorySettingsDefaults();
+    savedFlashCfg = buildCurrentPersistConfig();
+  }
+}
+
+void markConfigDirty(uint32_t now) {
+  g.cfgDirty = true;
+  g.lastCfgEditMs = now;
+}
+
+void flushConfigToFlashNow() {
+  g.cfgDirty = false;
+  PersistConfig nextCfg = buildCurrentPersistConfig();
+  if (nextCfg.workMode != savedFlashCfg.workMode ||
+      nextCfg.normHoldW != savedFlashCfg.normHoldW ||
+      nextCfg.maxHoldW != savedFlashCfg.maxHoldW ||
+      nextCfg.rightHand != savedFlashCfg.rightHand ||
+      nextCfg.aodFullMv != savedFlashCfg.aodFullMv ||
+      nextCfg.aodFullHystMv != savedFlashCfg.aodFullHystMv ||
+      nextCfg.idleOffSec != savedFlashCfg.idleOffSec ||
+      nextCfg.boostTenths != savedFlashCfg.boostTenths ||
+      nextCfg.normBoostW != savedFlashCfg.normBoostW ||
+      nextCfg.maxBoostW != savedFlashCfg.maxBoostW ||
+      nextCfg.tempLockC != savedFlashCfg.tempLockC ||
+      nextCfg.smartWatt != savedFlashCfg.smartWatt) {
+    IWatchdog.reload();
+    EEPROM.put(0, nextCfg);
+    savedFlashCfg = nextCfg;
+    IWatchdog.reload();
+  }
+}
+
+void flushConfigToFlashIfReady(uint32_t now) {
+  if (!g.cfgDirty || g.firing || (now - g.lastCfgEditMs < FLASH_SAVE_DELAY_MS)) return;
+  flushConfigToFlashNow();
+}
+
+// ----------------------------------------------------------------------------
+// 5. TIỆN ÍCH MÀU SẮC, ĐỒ HỌA TỪNG MÀN & CẢM BIẾN
+// ----------------------------------------------------------------------------
+uint16_t activeModeColor() { return (g.workMode == MODE_MAX) ? C_MAGENTA : C_CYAN; }
+int32_t activeMinSafeMohm() { return (g.workMode == MODE_MAX) ? MIN_MAX_MOHM : MIN_NORM_MOHM; }
+
+uint8_t calcSmartHoldWatts(int32_t rMohm, WorkMode mode) {
+  if (mode == MODE_MAX) {
+    uint8_t w = MAX_HOLD_MIN_W;
+    if (rMohm <= 150) w = 60;
+    else if (rMohm <= 220) w = 50;
+    else if (rMohm <= 350) w = 42;
+    else if (rMohm <= 600) w = 35;
+    return (uint8_t)constrain((int)w, MAX_HOLD_MIN_W, MAX_HOLD_MAX_W);
+  }
+  uint8_t w = NORM_HOLD_MIN_W;
+  if (rMohm <= 180) w = 55;
+  else if (rMohm <= 250) w = 45;
+  else if (rMohm <= 380) w = 38;
+  else if (rMohm <= 650) w = 28;
+  else if (rMohm <= 1100) w = 22;
+  return (uint8_t)constrain((int)w, NORM_HOLD_MIN_W, NORM_HOLD_MAX_W);
+}
+
+uint8_t calcSmartBoostWatts(int32_t rMohm, WorkMode mode) {
+  if (mode == MODE_MAX) {
+    if (rMohm <= 220) return 90;
+    if (rMohm <= 350) return 55;
+    if (rMohm <= 600) return 45;
+    return 35;
+  }
+  if (rMohm <= 250) return 75;
+  if (rMohm <= 380) return 50;
+  if (rMohm <= 650) return 38;
+  if (rMohm <= 1100) return 28;
+  return 22;
+}
+
+uint8_t activeBoostWatts() {
+  uint8_t base = (g.workMode == MODE_MAX) ? g.maxBoostW : g.normBoostW;
+  if (!g.smartWatt || g.coilMilliOhm < activeMinSafeMohm() || g.coilMilliOhm > MAX_SAFE_MOHM) {
+    return base;
+  }
+  uint8_t cap = calcSmartBoostWatts(g.coilMilliOhm, g.workMode);
+  return (base < cap) ? base : cap;
+}
+
+uint8_t activeHoldWatts() { return (g.workMode == MODE_MAX) ? g.maxHoldW : g.normHoldW; }
+
+void printScaled2(int32_t milli) {
+  tft.print(milli / 1000);
+  tft.print('.');
+  int32_t frac = (milli % 1000) / 10;
+  if (frac < 10) tft.print('0');
+  tft.print(frac);
+}
+
+uint16_t scaleRgb565(uint16_t color, uint8_t pct) {
+  uint16_t r = ((color >> 11) & 0x1F) * pct / 100;
+  uint16_t g6 = ((color >> 5) & 0x3F) * pct / 100;
+  uint16_t b = (color & 0x1F) * pct / 100;
+  return (uint16_t)((r << 11) | (g6 << 5) | b);
+}
+
+void drawCornerBorder(uint16_t col) {
+  tft.drawRoundRect(1, 1, 158, 78, 8, col);
+  tft.drawRoundRect(2, 2, 156, 76, 7, col);
+}
+
+// Vẽ chữ 'W' đúng chính xác vị trí chữ W trong "%2uW" tại (4, 22) Size 3 (x = 40, y = 22)
+void drawHeroUnitWOnly(uint16_t col) {
+  tft.setTextSize(3);
+  tft.setTextColor(col, C_BG);
+  tft.setCursor(40, 22);
+  tft.print('W');
+}
+
+void clearHeroUnitWBox() {
+  tft.fillRect(40, 22, 18, 24, C_BG);
+}
+
+// Vẽ 2 chữ số Watt (XX) ngay bên trái chữ 'W' tại (4, 22) Size 3
+void drawHeroDigitsOnly(uint16_t col) {
+  uint8_t w = activeHoldWatts();
+  tft.setTextSize(3);
+  tft.setTextColor(col, C_BG);
+  tft.setCursor(4, 22);
+  if (w < 10) tft.print(' ');
+  tft.print(w);
+}
+
+CoilStatus classifyCoil(int32_t rMohm) {
+  if (rMohm < 0) return COIL_OPEN;
+  if (rMohm > MAX_SAFE_MOHM) return COIL_OVER;
+  if (rMohm < activeMinSafeMohm()) return COIL_SHORT;
+  return COIL_OK;
+}
+
+void updateButton(DebouncedBtn &b, uint32_t now) {
+  b.pressedEdge = false;
+  bool raw = (digitalRead(b.pin) == LOW);
+  if (raw != b.rawLast) {
+    b.rawLast = raw;
+    b.rawChangeMs = now;
+  }
+  if ((now - b.rawChangeMs >= DEBOUNCE_MS) && (raw != b.stable)) {
+    b.stable = raw;
+    if (raw) b.pressedEdge = true;
+  }
+}
+
+void setPwmDuty(uint8_t dutyPct) {
+  dutyPct = constrain(dutyPct, 0, 100);
+  if (g.activeDuty != dutyPct) {
+    g.dirtyHero = true;
+    g.dirtyBar = true;
+  }
+  g.activeDuty = dutyPct;
+  if (dutyPct == 0) {
+    TIM2->CCR3 = 0;
+    tim2Fire->setCaptureCompare(2, 0, TICK_COMPARE_FORMAT);
+    return;
+  }
+  uint32_t offset = (dutyPct >= 50 && dutyPct < 70) ? 2 : (dutyPct >= 70 ? 20 : 8);
+  TIM2->CCR3 = (dutyPct / 2) + offset;
+  tim2Fire->setCaptureCompare(2, dutyPct, TICK_COMPARE_FORMAT);
+}
+
+uint8_t calcBattPctHyst(uint16_t mv, uint8_t prevPct, bool charging) {
+  uint8_t pct = 0;
+  uint16_t fullMv = (g.aodFullMv > 3700) ? g.aodFullMv : 4200;
+  if (mv <= 3300) {
+    pct = 0;
+  } else if (mv <= 3500) {
+    pct = (uint8_t)((mv - 3300) / 40);
+  } else if (mv < fullMv) {
+    uint32_t span = (uint32_t)(fullMv - 3500U);
+    pct = (uint8_t)(5U + (((uint32_t)(mv - 3500U) * 95UL) / span));
+    if (pct > 99) pct = 99;
+  } else {
+    pct = 100;
+  }
+
+  if (!charging && pct < prevPct && (prevPct - pct) < 3) return prevPct;
+  return pct;
+}
+
+uint16_t readBatteryMv() {
+  int32_t mv = (analogRead(PIN_ADC_VBAT) * SCALE_VBAT) / 1000;
+  return (uint16_t)fltVbat.update(mv, 3);
+}
+
+uint8_t readNtcTempC() {
+  int32_t mv = fltNtc.update((analogRead(PIN_ADC_NTC) * SCALE_NTC) / 1000, 4);
+  mv = constrain(mv, 1, (int32_t)VREF_MV - 1);
+  uint32_t rNtc = ((uint32_t)mv * 10000UL) / (VREF_MV - (uint32_t)mv);
+  for (uint8_t i = 0; i < 122; i++) {
+    if (rNtc >= NTC_TABLE_0_TO_121C[i]) return i;
+  }
+  return 121;
+}
+
+int32_t measureCoilMilliOhm(bool fastMode) {
+  uint8_t savedDuty = g.activeDuty;
+  if (savedDuty > 0) {
+    setPwmDuty(0);
+    delayMicroseconds(200);
+  }
+
+  pinMode(PIN_OHM_SINK, OUTPUT);
+  digitalWrite(PIN_OHM_SINK, LOW);
+  pinMode(PIN_ADC_PA6, INPUT_ANALOG);
+  digitalWrite(PIN_OHM_BIAS, HIGH);
+
+  int preReads = fastMode ? 45 : 100;
+  int iirReads = fastMode ? 24 : 48;
+
+  for (int i = 0; i < preReads; i++) {
+    analogRead(PIN_ADC_PA6);
+    analogRead(PIN_ADC_PB0);
+  }
+
+  IirFilter fltA, fltB;
+  int32_t vA = 0, vB = 0;
+  for (int i = 0; i < iirReads; i++) {
+    vA = fltA.update((analogRead(PIN_ADC_PA6) * SCALE_OHM_AB) / 1000, 3);
+    vB = fltB.update((analogRead(PIN_ADC_PB0) * SCALE_OHM_AB) / 1000, 3);
+  }
+
+  digitalWrite(PIN_OHM_BIAS, LOW);
+  pinMode(PIN_ADC_PA6, INPUT);
+  pinMode(PIN_OHM_SINK, INPUT);
+
+  if (savedDuty > 0) {
+    setPwmDuty(savedDuty);
+  }
+
+  int32_t diff = vB - vA;
+  if (abs(diff) < MIN_DIFF_MV || diff <= 0) return -1;
+  if (vA < 0) vA = 0;
+
+  int32_t r = (int32_t)(((uint32_t)vA * R_SHUNT_MOHM + (uint32_t)diff / 2U) / (uint32_t)diff) - R_TRACE_OFFSET;
+  return (r < 0) ? 0 : r;
+}
+
+void setFooter(const char *msg) {
+  uint8_t i = 0;
+  bool changed = false;
+  while (i < 16 && msg[i] != '\0') {
+    if (g.footerMsg[i] != msg[i]) changed = true;
+    g.footerMsg[i] = msg[i];
+    i++;
+  }
+  if (g.footerMsg[i] != '\0') changed = true;
+  g.footerMsg[i] = '\0';
+  if (changed) g.dirtyFooter = true;
+}
+
+void drawStaticFrame() {
+  tft.fillScreen(C_BG);
+  tft.fillRect(0, 0, 160, 15, C_PANEL);
+  tft.drawFastHLine(0, 15, 160, C_BORDER);
+  tft.drawRoundRect(2, 53, 156, 11, 3, C_BORDER);
+  tft.drawFastHLine(0, 66, 160, C_PANEL);
+}
+
+// ----------------------------------------------------------------------------
+// 6. CHUYỂN TRẠNG THÁI HỆ THỐNG (STARTUP / ACTIVE / SHUTDOWN / SLEEP)
+// ----------------------------------------------------------------------------
+inline void applyHudRotation() {
+  tft.setRotation(g.rightHand ? 3 : 1);
+}
+
+inline int8_t adjDirForPin(bool isLeftPin) {
+  return (isLeftPin == g.rightHand) ? -1 : +1;
+}
+
+void enterMainActive(uint32_t now) {
+  applyHudRotation();
+  g.sysState = SYS_ACTIVE;
+  g.alertActive = false;
+  g.lastActivityMs = now;
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+  g.coilMilliOhm = measureCoilMilliOhm(true);
+  drawStaticFrame();
+  g.dirtyTop = g.dirtyHero = g.dirtyBar = g.dirtyFooter = true;
+}
+
+void startStartupSequence(uint32_t now, bool fromSleep) {
+  if (fromSleep) {
+    tft.enableSleep(false);
+    delay(20);
+  }
+  applyHudRotation();
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+  tft.fillScreen(C_BG);
+
+  g.sysState       = SYS_STARTUP;
+  g.stPhase        = ST_BORDER_BLINK;
+  g.phaseStartMs   = now;
+  g.animStepLast   = -1;
+  g.lastFadeDrawMs = 0;
+  g.lastActivityMs = now;
+  g.batIrValid     = false;
+  g.batIrMohm      = 0;
+}
+
+void startShutdownSequence(uint32_t now) {
+  g.sysState     = SYS_SHUTDOWN;
+  g.sdPhase      = SD_SHOW_OFF;
+  g.phaseStartMs = now;
+  g.animStepLast = -1;
+
+  tft.fillRect(2, 18, 76, 32, C_BG);
+  tft.setTextSize(3);
+  tft.setTextColor(activeModeColor(), C_BG);
+  tft.setCursor(4, 22);
+  tft.print("OFF");
+}
+
+void enterSleepState() {
+  g.sysState = SYS_SLEEP;
+  analogWrite(PIN_LCD_BL, 0);
+  tft.enableSleep(true);
+}
+
+void showAlertPopup(const char *title, const char *detail, uint16_t accentCol) {
+  g.sysState = SYS_ACTIVE;
+  g.lastActivityMs = millis();
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+  g.alertActive = true;
+  g.alertUntilMs = millis() + ALERT_DURATION_MS;
+
+  tft.fillScreen(C_BG);
+  tft.drawRoundRect(3, 3, 154, 74, 6, accentCol);
+  tft.fillRect(4, 4, 152, 20, accentCol);
+
+  tft.setTextSize(2);
+  tft.setTextColor(C_BG, accentCol);
+  tft.setCursor(12, 7);
+  tft.print("CANH BAO!");
+
+  tft.setTextSize(2);
+  tft.setTextColor(accentCol, C_BG);
+  tft.setCursor(10, 32);
+  tft.print(title);
+
+  tft.setTextSize(1);
+  tft.setTextColor(C_WHITE, C_BG);
+  tft.setCursor(10, 56);
+  tft.print(detail);
+}
+
+void dismissAlertIfAny() {
+  if (!g.alertActive) return;
+  g.alertActive = false;
+  drawStaticFrame();
+  g.dirtyTop = g.dirtyHero = g.dirtyBar = g.dirtyFooter = true;
+}
+
+void stopFiring(const char *reason) {
+  setPwmDuty(0);
+  g.firing = false;
+  g.estPowerMw = 0;
+  g.estCurrentMa = 0;
+  g.vBatStopMv = g.vBatMv;
+  g.batIrMohm = 0;
+  setFooter(reason);
+  g.dirtyTop = true;
+  g.dirtyHero = true;
+  g.dirtyBar = true;
+  g.dirtyFooter = true;
+}
+
+// ----------------------------------------------------------------------------
+// 7. VẼ GIAO DIỆN HUD CHÍNH (160x80) - CÓ THỂ CHỈNH TRỰC TIẾP TRONG STUDIO
+// ----------------------------------------------------------------------------
+void renderTopBar() {
+  tft.setTextSize(1);
+
+  uint16_t badgeCol = activeModeColor();
+  tft.fillRoundRect(2, 2, 38, 11, 2, badgeCol);
+  tft.setTextColor(C_BG, badgeCol);
+  tft.setCursor(6, 4);
+  tft.print(g.workMode == MODE_MAX ? "MAX " : "NORM");
+
+  tft.setCursor(45, 4);
+  if (g.firing) {
+    bool isBoost = (millis() - g.fireStartMs < g.boostTimeMs);
+    tft.setTextColor(isBoost ? C_AMBER : C_GREEN, C_PANEL);
+    tft.print(isBoost ? "BOOST" : "STEAD");
+  } else {
+    tft.setTextColor(C_MUTED, C_PANEL);
+    tft.print("IDLE ");
+  }
+
+  tft.setCursor(78, 4);
+  if (g.smartWatt) {
+    tft.setTextColor(C_CYAN, C_PANEL);
+    tft.print('S');
+  } else {
+    tft.setTextColor(C_PANEL, C_PANEL);
+    tft.print(' ');
+  }
+
+  uint16_t tCol = (g.tempC >= 55) ? C_RED : (g.tempC >= 48 ? C_AMBER : C_WHITE);
+  tft.setTextColor(tCol, C_PANEL);
+  tft.setCursor(92, 4);
+  if (g.tempC < 10) tft.print(' ');
+  tft.print(g.tempC);
+  tft.print('C');
+  if (g.tempC < 100) tft.print(' ');
+
+  tft.setCursor(118, 4);
+  if (g.chargingActive) {
+    tft.setTextColor(C_YELLOW, C_PANEL);
+    tft.print('+');
+  } else if (g.usbPresent) {
+    tft.setTextColor(C_CYAN, C_PANEL);
+    tft.print('U');
+  } else {
+    tft.setTextColor(C_PANEL, C_PANEL);
+    tft.print(' ');
+  }
+  tft.drawRect(126, 3, 28, 9, C_WHITE);
+  tft.fillRect(154, 5, 2, 5, C_WHITE);
+  uint16_t fillCol = (g.battPct <= 20) ? C_RED : (g.chargingActive ? C_YELLOW : C_GREEN);
+  uint8_t fillW = (uint16_t)24 * g.battPct / 100;
+  if (fillW > 0) tft.fillRect(128, 5, fillW, 5, fillCol);
+  if (fillW < 24) tft.fillRect(128 + fillW, 5, 24 - fillW, 5, C_BG);
+
+  g.dirtyTop = false;
+}
+
+void renderHeroSection() {
+  uint16_t heroColor = activeModeColor();
+  uint32_t dispW = activeHoldWatts();
+
+  if (g.firing) {
+    bool isBoost = (millis() - g.fireStartMs < g.boostTimeMs);
+    heroColor = isBoost ? C_AMBER : (g.workMode == MODE_MAX ? C_MAGENTA : C_GREEN);
+    dispW = (g.estPowerMw + 500) / 1000;
+  }
+
+  tft.setTextSize(3);
+  tft.setTextColor(heroColor, C_BG);
+  tft.setCursor(4, 22);
+  if (dispW < 10) tft.print(' ');
+  tft.print(dispW);
+  tft.print("W ");
+
+  tft.setTextSize(1);
+  tft.setCursor(82, 19);
+  CoilStatus cst = classifyCoil(g.coilMilliOhm);
+  if (cst == COIL_OPEN) {
+    tft.setTextColor(C_YELLOW, C_BG);
+    tft.print("R: NO LOAD  ");
+  } else if (cst == COIL_OVER) {
+    tft.setTextColor(C_AMBER, C_BG);
+    tft.print("R:>");
+    printScaled2(g.coilMilliOhm);
+    tft.print(g.coilMilliOhm < 10000 ? "R!  " : "R! ");
+  } else if (cst == COIL_SHORT) {
+    tft.setTextColor(C_RED, C_BG);
+    tft.print("R: SHORT!   ");
+  } else {
+    tft.setTextColor(C_CYAN, C_BG);
+    tft.print("R: ");
+    printScaled2(g.coilMilliOhm);
+    tft.print(" Ohm ");
+  }
+
+  tft.setCursor(82, 30);
+  if (g.firing) {
+    uint32_t amps = g.estCurrentMa / 1000;
+    tft.setTextColor(C_WHITE, C_BG);
+    tft.print("I: ");
+    if (amps < 10) tft.print(' ');
+    tft.print(amps);
+    tft.print('.');
+    tft.print((g.estCurrentMa % 1000) / 100);
+    tft.print(" A   ");
+  } else {
+    tft.setTextColor(g.vBatMv < 3250 ? C_RED : C_GREEN, C_BG);
+    tft.print("BAT: ");
+    printScaled2(g.vBatMv);
+    tft.print(" V ");
+  }
+
+  tft.setCursor(82, 41);
+  if (g.firing) {
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.print("PWM:");
+    if (g.activeDuty < 100) tft.print(' ');
+    if (g.activeDuty < 10) tft.print(' ');
+    tft.print(g.activeDuty);
+    tft.print("% ");
+    tft.print(g.vBatMv / 1000);
+    tft.print('.');
+    tft.print((g.vBatMv % 1000) / 100);
+    tft.print('V');
+  } else {
+    tft.setTextColor(g.workMode == MODE_MAX ? C_MAGENTA : C_MUTED, C_BG);
+    tft.print("BST:");
+    tft.print(activeBoostWatts());
+    tft.print("W>");
+    tft.print(activeHoldWatts());
+    tft.print("W  ");
+  }
+
+  g.dirtyHero = false;
+}
+
+void renderProgressBar() {
+  uint8_t pct = 0;
+  uint16_t barColor = activeModeColor();
+
+  if (g.firing) {
+    uint32_t elapsed = millis() - g.fireStartMs;
+    if (elapsed < g.boostTimeMs) {
+      pct = (uint8_t)(((g.boostTimeMs - elapsed) * 100UL) / max(1UL, (unsigned long)g.boostTimeMs));
+      barColor = C_AMBER;
+    } else {
+      pct = g.activeDuty;
+      barColor = (g.workMode == MODE_MAX) ? C_MAGENTA : C_GREEN;
+    }
+  } else {
+    if (g.workMode == MODE_NORM) {
+      pct = (uint8_t)(((g.normHoldW - NORM_HOLD_MIN_W) * 100UL) / (NORM_HOLD_MAX_W - NORM_HOLD_MIN_W));
+    } else {
+      pct = (uint8_t)(((g.maxHoldW - MAX_HOLD_MIN_W) * 100UL) / (MAX_HOLD_MAX_W - MAX_HOLD_MIN_W));
+    }
+  }
+
+  uint8_t barPx = (uint16_t)152 * constrain(pct, 0, 100) / 100;
+  if (barPx > 0) tft.fillRect(4, 55, barPx, 7, barColor);
+  if (barPx < 152) tft.fillRect(4 + barPx, 55, 152 - barPx, 7, C_BG);
+
+  g.dirtyBar = false;
+}
+
+void renderFooter() {
+  tft.setTextSize(1);
+  tft.setCursor(4, 70);
+  if (g.firing) {
+    uint32_t el = millis() - g.fireStartMs;
+    uint32_t sec = el / 1000;
+    if (el < g.boostTimeMs) {
+      uint32_t rem = (g.boostTimeMs - el + 99) / 100;
+      tft.setTextColor(C_AMBER, C_BG);
+      tft.print("BST ");
+      tft.print(activeBoostWatts());
+      tft.print("W ");
+      tft.print(rem / 10);
+      tft.print('.');
+      tft.print(rem % 10);
+      tft.print("s>");
+      tft.print(activeHoldWatts());
+      tft.print('W');
+    } else {
+      tft.setTextColor(g.workMode == MODE_MAX ? C_MAGENTA : C_GREEN, C_BG);
+      tft.print("RUN ");
+      tft.print(activeHoldWatts());
+      tft.print("W ");
+      tft.print(sec);
+      tft.print('s');
+      uint8_t used = 9 + ((sec >= 100) ? 3 : ((sec >= 10) ? 2 : 1));
+      for (uint8_t sp = used; sp < 16; sp++) tft.print(' ');
+    }
+  } else {
+    tft.setTextColor(strncmp(g.footerMsg, "READY", 5) == 0 ? C_MUTED : C_YELLOW, C_BG);
+    tft.print(g.footerMsg);
+    uint8_t flen = strlen(g.footerMsg);
+    if (flen < 16) tft.fillRect(4 + flen * 6, 70, (16 - flen) * 6, 8, C_BG);
+  }
+
+  // Bên phải footer (x=104..158): hiển thị nội trở pin sụt áp (xx mohm) / hồi áp (-xx mohm)
+  uint16_t irCol = (g.batIrMohm > 0) ? C_AMBER : ((g.batIrMohm < 0) ? C_CYAN : C_MUTED);
+  tft.setTextColor(irCol, C_BG);
+  tft.setCursor(104, 70);
+  int32_t ir = g.batIrMohm;
+  int32_t mag = (ir < 0) ? -ir : ir;
+  uint8_t digits = (mag >= 100) ? 3 : ((mag >= 10) ? 2 : 1);
+  uint8_t len = digits + ((ir < 0) ? 1 : 0);
+  for (uint8_t sp = len; sp < 4; sp++) tft.print(' ');
+  tft.print(ir);
+  tft.print(" mohm");
+
+  g.dirtyFooter = false;
+}
+
+void renderHudIfDirty() {
+  if (g.sysState != SYS_ACTIVE || g.alertActive) return;
+  if (g.dirtyTop)    renderTopBar();
+  if (g.dirtyHero)   renderHeroSection();
+  if (g.dirtyBar)    renderProgressBar();
+  if (g.dirtyFooter) renderFooter();
+}
+
+uint8_t computeTargetDuty(uint8_t targetWatts) {
+  if (g.coilMilliOhm <= 0 || g.vBatMv < 2500) return 0;
+  uint32_t num = (uint32_t)targetWatts * 1000UL * (uint32_t)g.coilMilliOhm;
+  uint32_t vSq = (uint32_t)g.vBatMv * (uint32_t)g.vBatMv;
+  uint32_t den = (vSq + 50UL) / 100UL;
+  uint32_t d = (num + den / 2UL) / den;
+  return (uint8_t)constrain(d, 10UL, 100UL);
+}
+
+void applySmartAutoWatt(uint32_t now, bool forceApply, bool updateFooter) {
+  if (!g.smartWatt || classifyCoil(g.coilMilliOhm) != COIL_OK) return;
+  if (!forceApply && g.smartLastOhm >= 0 && abs(g.coilMilliOhm - g.smartLastOhm) < 25) return;
+
+  uint8_t target = calcSmartHoldWatts(g.coilMilliOhm, g.workMode);
+  g.smartLastOhm = g.coilMilliOhm;
+  bool changed = false;
+  if (g.workMode == MODE_NORM) {
+    if (g.normHoldW != target) {
+      g.normHoldW = target;
+      changed = true;
+    }
+  } else {
+    if (g.maxHoldW != target) {
+      g.maxHoldW = target;
+      changed = true;
+    }
+  }
+  if (changed) {
+    g.dirtyHero = g.dirtyBar = true;
+    markConfigDirty(now);
+    if (updateFooter && !g.firing) {
+      char sBuf[17];
+      snprintf(sBuf, sizeof(sBuf), "SMART AUTO %2uW", target);
+      setFooter(sBuf);
+    }
+  }
+}
+
+void applyWattStep(int8_t dir, uint32_t now) {
+  if (g.workMode == MODE_NORM) {
+    int nextW = constrain((int)g.normHoldW + dir, NORM_HOLD_MIN_W, NORM_HOLD_MAX_W);
+    if (nextW != g.normHoldW) {
+      g.normHoldW = (uint8_t)nextW;
+      g.dirtyHero = g.dirtyBar = true;
+      markConfigDirty(now);
+      if (!g.firing) setFooter("NORM READY");
+    }
+  } else {
+    int nextW = constrain((int)g.maxHoldW + dir, MAX_HOLD_MIN_W, MAX_HOLD_MAX_W);
+    if (nextW != g.maxHoldW) {
+      g.maxHoldW = (uint8_t)nextW;
+      g.dirtyHero = g.dirtyBar = true;
+      markConfigDirty(now);
+      if (!g.firing) setFooter("MAX READY 0.12+");
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 8. CẬP NHẬT TRÌNH TỰ STARTUP (VIỀN 3 NHÁY -> W 3 NHÁY -> XX SÁNG DẦN) & SHUTDOWN
+// ----------------------------------------------------------------------------
+void stepStartupAnimation(uint32_t now) {
+  uint32_t el = now - g.phaseStartMs;
+  uint16_t modeCol = activeModeColor();
+
+  switch (g.stPhase) {
+    case ST_BORDER_BLINK: {
+      if (el >= ST1_BORDER_MS) {
+        drawCornerBorder(C_BG);
+        g.stPhase = ST_BLINK_W_UNIT;
+        g.phaseStartMs = now;
+        g.animStepLast = -1;
+        break;
+      }
+      int8_t step = (int8_t)((el * 6UL) / ST1_BORDER_MS);
+      if (step != g.animStepLast) {
+        g.animStepLast = step;
+        drawCornerBorder((step % 2 == 0) ? modeCol : C_BG);
+      }
+      break;
+    }
+
+    case ST_BLINK_W_UNIT: {
+      if (el >= ST2_W_BLINK_MS) {
+        drawHeroUnitWOnly(modeCol);
+        g.stPhase = ST_FADE_XX;
+        g.phaseStartMs = now;
+        g.lastFadeDrawMs = 0;
+        break;
+      }
+      int8_t step = (int8_t)((el * 5UL) / ST2_W_BLINK_MS);
+      if (step != g.animStepLast) {
+        g.animStepLast = step;
+        if (step % 2 == 0) drawHeroUnitWOnly(modeCol);
+        else clearHeroUnitWBox();
+      }
+      break;
+    }
+
+    case ST_FADE_XX: {
+      if (el >= ST3_XX_FADE_MS) {
+        drawHeroDigitsOnly(modeCol);
+        enterMainActive(now);
+        break;
+      }
+      if (now - g.lastFadeDrawMs >= 25) {
+        g.lastFadeDrawMs = now;
+        uint8_t pct = (uint8_t)(12UL + (el * 88UL) / ST3_XX_FADE_MS);
+        drawHeroDigitsOnly(scaleRgb565(modeCol, pct));
+      }
+      break;
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 8B. MÀN HÌNH BÁO SẠC ALWAYS-ON DISPLAY (TÁCH BIỆT HOÀN TOÀN VỚI MÀN CHÍNH)
+// ----------------------------------------------------------------------------
+uint8_t calcAodColorTier(uint8_t pct) {
+  if (pct <= 10) return 0; // Đỏ: 0 - 10%
+  if (pct <= 30) return 1; // Vàng: 11 - 30%
+  return 2;                // Xanh lá cây: 31 - 100%
+}
+
+uint8_t calcAodSegIdx(uint8_t pct) {
+  if (pct == 0) return 0;
+  return (uint8_t)constrain(((int)pct - 1) / 10, 0, 9);
+}
+
+uint8_t calcAodBreathPct(uint32_t elapsedMs) {
+  uint32_t period = max(400UL, (unsigned long)AOD_BREATH_PERIOD_MS);
+  uint32_t half = period / 2UL;
+  uint32_t ph = elapsedMs % period;
+  uint32_t u = (ph < half) ? (100UL - (ph * 100UL) / half) : (((ph - half) * 100UL) / half);
+  uint32_t ease = (u * u * (300UL - 2UL * u)) / 10000UL;
+  return (uint8_t)(20U + (ease * 80U) / 100U);
+}
+
+bool updateAodFullState(uint16_t mv) {
+  if (mv >= g.aodFullMv) {
+    g.aodFull = true;
+  } else if ((int32_t)mv <= (int32_t)g.aodFullMv - (int32_t)g.aodFullHystMv) {
+    g.aodFull = false;
+  }
+  return g.aodFull;
+}
+
+void setAodBacklight(uint8_t bl) {
+  if (bl != g.aodBlLast) {
+    g.aodBlLast = bl;
+    analogWrite(PIN_LCD_BL, bl);
+  }
+}
+
+void drawAodPillSegment(uint8_t seg, uint16_t col) {
+  int16_t x0 = 41 + (int16_t)seg * 7;
+  int16_t x1 = x0 + 6;
+  for (int16_t y = 25; y <= 54; y++) {
+    int16_t inset = 0;
+    if (y == 25 || y == 54) inset = 3;
+    else if (y == 26 || y == 53) inset = 2;
+    else if (y == 27 || y == 52) inset = 1;
+
+    int16_t pL = 41 + inset;
+    int16_t pR = 110 - inset;
+    int16_t sL = max(x0, pL);
+    int16_t sR = min(x1, pR);
+    if (sR < sL) continue;
+
+    bool hasHalo = false;
+    int16_t hL = 160;
+    int16_t hR = -1;
+    if (y <= 45) {
+      int16_t a1 = 85 + ((-31) * (y - 8)) / 37;
+      int16_t b1 = 85 + ((-1) * (y - 8)) / 37;
+      hL = min(a1, b1);
+      hR = max(a1, b1);
+      hasHalo = true;
+    }
+    if (y >= 35) {
+      int16_t a2 = 97 + ((-30) * (y - 35)) / 37;
+      int16_t b2 = 70 + ((-3) * (y - 35)) / 37;
+      int16_t lo2 = min(a2, b2);
+      int16_t hi2 = max(a2, b2);
+      if (hasHalo) {
+        hL = min(hL, lo2);
+        hR = max(hR, hi2);
+      } else {
+        hL = lo2;
+        hR = hi2;
+        hasHalo = true;
+      }
+    }
+
+    if (!hasHalo || sR < hL || sL > hR) {
+      tft.drawFastHLine(sL, y, sR - sL + 1, col);
+    } else {
+      if (sL < hL) {
+        tft.drawFastHLine(sL, y, hL - sL, col);
+      }
+      if (sR > hR) {
+        tft.drawFastHLine(hR + 1, y, sR - hR, col);
+      }
+    }
+  }
+}
+
+void renderChargingAodFull(uint8_t activeSeg, uint8_t segBreathPct) {
+  uint16_t fillBase = C_GREEN;
+  if (g.battPct <= 10) {
+    fillBase = C_RED;
+  } else if (g.battPct <= 30) {
+    fillBase = C_YELLOW;
+  }
+  uint16_t breathCol = scaleRgb565(fillBase, segBreathPct);
+
+  // Khung pin xám bo tròn + nền đen ruột 70px (10 cột x 7px từ x=41..110)
+  tft.fillRoundRect(34, 18, 84, 44, 9, C_AOD_GRAY);
+  tft.fillRoundRect(38, 22, 76, 36, 6, C_BG);
+
+  // Cực dương pin hình bán nguyệt D-cap bên phải
+  tft.fillRoundRect(118, 31, 9, 18, 4, C_AOD_GRAY);
+  tft.fillRect(118, 31, 3, 18, C_BG);
+
+  // Vẽ 10 cột 10%: trước cột sạc giữ sáng đặc, cột hiện tại thở mượt, cột sau để đen
+  for (uint8_t s = 0; s < 10; s++) {
+    uint16_t sCol = C_BG;
+    if (s < activeSeg) {
+      sCol = fillBase;
+    } else if (s == activeSeg) {
+      sCol = breathCol;
+    }
+    drawAodPillSegment(s, sCol);
+  }
+
+  // Viền cắt nền đen quanh tia sét (tách rời thân pin & màu nền)
+  tft.fillTriangle(85, 8, 54, 45, 84, 45, C_BG);
+  tft.fillTriangle(70, 35, 97, 35, 67, 72, C_BG);
+
+  // Tia sét xám ở chính giữa
+  tft.fillTriangle(82, 13, 61, 42, 78, 42, C_AOD_GRAY);
+  tft.fillTriangle(73, 38, 90, 38, 69, 67, C_AOD_GRAY);
+}
+
+void syncAodSegments(uint8_t curSeg, uint8_t curTier, uint8_t breathPct, bool forceAll) {
+  uint16_t fillBase = (curTier == 0) ? C_RED : ((curTier == 1) ? C_YELLOW : C_GREEN);
+  if (forceAll || curTier != g.aodTierLast) {
+    for (uint8_t s = 0; s < 10; s++) {
+      uint16_t col = C_BG;
+      if (s < curSeg) col = fillBase;
+      else if (s == curSeg) col = scaleRgb565(fillBase, breathPct);
+      drawAodPillSegment(s, col);
+    }
+    g.aodTierLast   = curTier;
+    g.aodSegLast    = curSeg;
+    g.aodSegPctLast = breathPct;
+    return;
+  }
+
+  if (curSeg != g.aodSegLast) {
+    if (curSeg > g.aodSegLast) {
+      for (uint8_t s = g.aodSegLast; s < curSeg; s++) {
+        drawAodPillSegment(s, fillBase);
+      }
+    } else {
+      for (uint8_t s = curSeg + 1; s <= g.aodSegLast; s++) {
+        drawAodPillSegment(s, C_BG);
+      }
+    }
+    g.aodSegLast = curSeg;
+    g.aodSegPctLast = 255;
+  }
+
+  if (breathPct != g.aodSegPctLast) {
+    drawAodPillSegment(curSeg, scaleRgb565(fillBase, breathPct));
+    g.aodSegPctLast = breathPct;
+  }
+}
+
+void enterChargingAod(uint32_t now, bool fromSleep) {
+  // Tắt đèn nền trước khi vẽ khung đầu -> hết hẳn hiện tượng chớp xám / nháy hình
+  g.aodBlLast = 0;
+  analogWrite(PIN_LCD_BL, 0);
+  if (fromSleep) {
+    tft.enableSleep(false);
+    delay(20);
+  }
+  // Màn sạc AOD giữ cố định góc chuẩn (rotation 1) giống nhau cho cả tay trái và tay phải
+  tft.setRotation(1);
+  tft.fillScreen(C_BG);
+
+  bool isFull = (g.vBatMv >= g.aodFullMv);
+  g.aodFull = isFull;
+  uint8_t dispPct = isFull ? 100 : g.battPct;
+  uint8_t curTier = calcAodColorTier(dispPct);
+  uint8_t curSeg  = calcAodSegIdx(dispPct);
+  g.sysState            = SYS_CHARGING_AOD;
+  g.aodPhase            = AOD_FADE_IN;
+  g.phaseStartMs        = now;
+  g.lastFadeDrawMs      = 0;
+  g.aodStartBl          = 0;
+  g.aodFadeDurMs        = max(100UL, (unsigned long)AOD_FADE_MS);
+  g.aodTierLast         = curTier;
+  g.aodSegLast          = curSeg;
+  g.aodSegPctLast       = 100;
+  g.aodBreathStartMs    = now;
+  g.aodLastBreathDrawMs = now;
+  renderChargingAodFull(curSeg, 100);
+}
+
+void startChargingAodUnplugHold(uint32_t now) {
+  uint8_t dispPct = g.aodFull ? 100 : g.battPct;
+  uint8_t curTier = calcAodColorTier(dispPct);
+  uint8_t curSeg  = calcAodSegIdx(dispPct);
+  g.aodPhase     = AOD_UNPLUG_HOLD;
+  g.phaseStartMs = now;
+  setAodBacklight(BL_AOD_LEVEL);
+  syncAodSegments(curSeg, curTier, 100, (curTier != g.aodTierLast || curSeg != g.aodSegLast));
+}
+
+void startChargingAodFadeOut(uint32_t now) {
+  g.aodPhase       = AOD_FADE_OUT;
+  g.phaseStartMs   = now;
+  g.lastFadeDrawMs = 0;
+  g.aodStartBl     = g.aodBlLast;
+  g.aodFadeDurMs   = max(60UL, (AOD_FADE_MS * g.aodStartBl) / max(1U, (unsigned)BL_AOD_LEVEL));
+}
+
+void resumeChargingAodFadeIn(uint32_t now) {
+  g.aodPhase       = AOD_FADE_IN;
+  g.phaseStartMs   = now;
+  g.lastFadeDrawMs = 0;
+  g.aodStartBl     = g.aodBlLast;
+  uint8_t rem = (g.aodStartBl < BL_AOD_LEVEL) ? (BL_AOD_LEVEL - g.aodStartBl) : 0;
+  g.aodFadeDurMs   = max(60UL, (AOD_FADE_MS * rem) / max(1U, (unsigned)BL_AOD_LEVEL));
+}
+
+void stepChargingAod(uint32_t now) {
+  uint32_t el  = now - g.phaseStartMs;
+  uint32_t dur = max(1UL, g.aodFadeDurMs);
+  bool wasFull = g.aodFull;
+  bool isFull  = updateAodFullState(g.vBatMv);
+  if (wasFull && !isFull) {
+    g.aodBreathStartMs = now;
+  }
+  uint8_t dispPct = isFull ? 100 : g.battPct;
+  uint8_t curTier = calcAodColorTier(dispPct);
+  uint8_t curSeg  = calcAodSegIdx(dispPct);
+
+  switch (g.aodPhase) {
+    case AOD_FADE_IN: {
+      if (!g.usbPresent) {
+        if (g.aodBlLast <= 10) enterSleepState();
+        else startChargingAodFadeOut(now);
+        break;
+      }
+      if (el >= dur) {
+        setAodBacklight(BL_AOD_LEVEL);
+        g.aodPhase            = AOD_STEADY;
+        g.aodBreathStartMs    = now;
+        g.aodLastBreathDrawMs = now;
+        syncAodSegments(curSeg, curTier, 100, false);
+        break;
+      }
+      if (now - g.lastFadeDrawMs >= 15) {
+        g.lastFadeDrawMs = now;
+        uint32_t p = (el * 100UL) / dur;
+        uint32_t s = (p * p * (300UL - 2UL * p)) / 10000UL;
+        uint8_t bl = (uint8_t)constrain(
+          (int)(g.aodStartBl + ((uint32_t)(BL_AOD_LEVEL - g.aodStartBl) * s) / 100UL),
+          0, (int)BL_AOD_LEVEL
+        );
+        setAodBacklight(bl);
+      }
+      break;
+    }
+
+    case AOD_STEADY: {
+      if (!g.usbPresent) {
+        startChargingAodUnplugHold(now);
+        break;
+      }
+      uint8_t bNow = isFull ? 100 : calcAodBreathPct(now - g.aodBreathStartMs);
+      if (curTier != g.aodTierLast || curSeg != g.aodSegLast) {
+        g.aodLastBreathDrawMs = now;
+        syncAodSegments(curSeg, curTier, bNow, false);
+      } else if (isFull) {
+        if (g.aodSegPctLast != 100) {
+          g.aodLastBreathDrawMs = now;
+          syncAodSegments(curSeg, curTier, 100, false);
+        }
+      } else if (now - g.aodLastBreathDrawMs >= 33) {
+        g.aodLastBreathDrawMs = now;
+        syncAodSegments(curSeg, curTier, bNow, false);
+      }
+      break;
+    }
+
+    case AOD_UNPLUG_HOLD: {
+      if (g.usbPresent) {
+        g.aodPhase            = AOD_STEADY;
+        g.aodBreathStartMs    = now;
+        g.aodLastBreathDrawMs = now;
+        break;
+      }
+      // Giữ cột hiện tại sáng đặc 100% đứng yên suốt 5s rồi mới tối dần
+      if (el >= AOD_UNPLUG_HOLD_MS) {
+        startChargingAodFadeOut(now);
+      }
+      break;
+    }
+
+    case AOD_FADE_OUT: {
+      if (g.usbPresent) {
+        resumeChargingAodFadeIn(now);
+        break;
+      }
+      if (el >= dur) {
+        setAodBacklight(0);
+        enterSleepState();
+        break;
+      }
+      if (now - g.lastFadeDrawMs >= 15) {
+        g.lastFadeDrawMs = now;
+        uint32_t p = (el * 100UL) / dur;
+        uint32_t s = (p * p * (300UL - 2UL * p)) / 10000UL;
+        uint8_t bl = (uint8_t)constrain(
+          (int)g.aodStartBl - (int)((g.aodStartBl * s) / 100UL),
+          0, (int)BL_AOD_LEVEL
+        );
+        setAodBacklight(bl);
+      }
+      break;
+    }
+  }
+}
+
+void stepShutdownAnimation(uint32_t now) {
+  uint32_t el = now - g.phaseStartMs;
+  uint16_t modeCol = activeModeColor();
+
+  switch (g.sdPhase) {
+    case SD_SHOW_OFF:
+      if (el >= SD1_SHOW_OFF_MS) {
+        g.sdPhase = SD_BORDER_BLINK;
+        g.phaseStartMs = now;
+        g.animStepLast = -1;
+        analogWrite(PIN_LCD_BL, BL_SHUTDOWN_DIM);
+        tft.fillScreen(C_BG);
+      }
+      break;
+
+    case SD_BORDER_BLINK:
+      if (el >= SD2_BORDER_MS) {
+        if (g.usbPresent) {
+          enterChargingAod(now, false);
+        } else {
+          enterSleepState();
+        }
+        break;
+      }
+      {
+        int8_t step = (int8_t)((el * 6UL) / SD2_BORDER_MS);
+        if (step != g.animStepLast) {
+          g.animStepLast = step;
+          drawCornerBorder((step % 2 == 0) ? modeCol : C_BG);
+        }
+      }
+      break;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 8C. MÀN HƯỚNG DẪN NÚT SAU KHI XOAY 180° (TRƯỢT RA 0.7s -> GIỮ 1.0s -> TỤT VÀO 0.7s)
+// ----------------------------------------------------------------------------
+void renderRotateGuideStep(int32_t curW, int32_t prevW, uint8_t isRightHand) {
+  curW = constrain(curW, 0L, 96L);
+  prevW = constrain(prevW, 0L, 96L);
+  uint16_t modeCol = activeModeColor();
+  tft.setTextSize(2);
+
+  if (isRightHand != 0) {
+    if (curW < prevW) {
+      tft.fillRect(160 - prevW, 2, prevW - curW, 76, C_BG);
+    }
+    if (curW <= 0) return;
+
+    int32_t px = 160 - curW;
+    tft.fillRect(px, 2, 2, 76, modeCol);
+    tft.drawFastHLine(px + 2, 2, max(0L, curW - 2), C_BORDER);
+    tft.drawFastHLine(px + 2, 77, max(0L, curW - 2), C_BORDER);
+
+    int32_t bodyW = max(0L, curW - 6);
+    tft.fillRect(px + 2, 3, bodyW, 6, C_PANEL);
+    tft.fillRect(px + 2, 9, min(8L, bodyW), 16, C_PANEL);
+    tft.fillRect(px + 82, 9, max(0L, 156 - (px + 82)), 16, C_PANEL);
+    tft.fillRect(px + 2, 25, bodyW, 11, C_PANEL);
+    tft.fillRect(px + 2, 36, min(20L, bodyW), 8, C_PANEL);
+    tft.fillRect(px + 70, 36, max(0L, 156 - (px + 70)), 8, C_PANEL);
+    tft.fillRect(px + 2, 44, bodyW, 11, C_PANEL);
+    tft.fillRect(px + 2, 55, min(8L, bodyW), 16, C_PANEL);
+    tft.fillRect(px + 82, 55, max(0L, 156 - (px + 82)), 16, C_PANEL);
+    tft.fillRect(px + 2, 71, bodyW, 6, C_PANEL);
+
+    tft.setTextColor(C_GREEN, C_PANEL);
+    tft.setCursor(px + 10, 9);
+    tft.print("Tang +");
+
+    tft.setTextSize(1);
+    tft.setTextColor(C_WHITE, C_PANEL);
+    tft.setCursor(px + 22, 36);
+    tft.print("TAY PHAI");
+
+    tft.setTextSize(2);
+    tft.setTextColor(C_AMBER, C_PANEL);
+    tft.setCursor(px + 10, 55);
+    tft.print("Giam -");
+
+    int32_t edgeX = max(px + 2, 156L);
+    int32_t edgeW = max(0L, 160L - edgeX);
+    if (edgeW > 0) {
+      tft.fillRect(edgeX, 3, edgeW, 3, C_PANEL);
+      tft.fillRect(edgeX, 6, edgeW, 22, C_GREEN);
+      tft.fillRect(edgeX, 28, edgeW, 24, C_PANEL);
+      tft.fillRect(edgeX, 52, edgeW, 22, C_AMBER);
+      tft.fillRect(edgeX, 74, edgeW, 3, C_PANEL);
+    }
+  } else {
+    if (curW < prevW) {
+      tft.fillRect(curW, 2, prevW - curW, 76, C_BG);
+    }
+    if (curW <= 0) return;
+
+    int32_t px = curW - 96;
+    tft.fillRect(curW - 2, 2, 2, 76, modeCol);
+    tft.drawFastHLine(0, 2, max(0L, curW - 2), C_BORDER);
+    tft.drawFastHLine(0, 77, max(0L, curW - 2), C_BORDER);
+
+    int32_t bodyR = max(4L, curW - 2);
+    int32_t bodyW = max(0L, bodyR - 4);
+    tft.fillRect(4, 3, bodyW, 6, C_PANEL);
+    tft.fillRect(4, 9, max(0L, min(bodyR, px + 14) - 4), 16, C_PANEL);
+    tft.fillRect(max(4L, px + 86), 9, max(0L, bodyR - max(4L, px + 86)), 16, C_PANEL);
+    tft.fillRect(4, 25, bodyW, 11, C_PANEL);
+    tft.fillRect(4, 36, max(0L, min(bodyR, px + 24) - 4), 8, C_PANEL);
+    tft.fillRect(max(4L, px + 72), 36, max(0L, bodyR - max(4L, px + 72)), 8, C_PANEL);
+    tft.fillRect(4, 44, bodyW, 11, C_PANEL);
+    tft.fillRect(4, 55, max(0L, min(bodyR, px + 14) - 4), 16, C_PANEL);
+    tft.fillRect(max(4L, px + 86), 55, max(0L, bodyR - max(4L, px + 86)), 16, C_PANEL);
+    tft.fillRect(4, 71, bodyW, 6, C_PANEL);
+
+    tft.setTextColor(C_GREEN, C_PANEL);
+    tft.setCursor(px + 14, 9);
+    tft.print("+ Tang");
+
+    tft.setTextSize(1);
+    tft.setTextColor(C_WHITE, C_PANEL);
+    tft.setCursor(px + 24, 36);
+    tft.print("TAY TRAI");
+
+    tft.setTextSize(2);
+    tft.setTextColor(C_AMBER, C_PANEL);
+    tft.setCursor(px + 14, 55);
+    tft.print("- Giam");
+
+    int32_t edgeW = min(4L, max(0L, curW - 2));
+    if (edgeW > 0) {
+      tft.fillRect(0, 3, edgeW, 3, C_PANEL);
+      tft.fillRect(0, 6, edgeW, 22, C_GREEN);
+      tft.fillRect(0, 28, edgeW, 24, C_PANEL);
+      tft.fillRect(0, 52, edgeW, 22, C_AMBER);
+      tft.fillRect(0, 74, edgeW, 3, C_PANEL);
+    }
+  }
+}
+
+uint8_t calcRotateGuideW(GuidePhase ph, uint32_t el) {
+  constexpr uint32_t MAX_W = 96UL;
+  uint32_t dur = max(1UL, (unsigned long)GUIDE_SLIDE_MS);
+  if (ph == GUIDE_HOLD) return (uint8_t)MAX_W;
+  uint32_t p = min(100UL, (el * 100UL) / dur);
+  if (ph == GUIDE_SLIDE_OUT) {
+    uint32_t inv = 100UL - p;
+    uint32_t ease = 100UL - (inv * inv * inv) / 10000UL;
+    return (uint8_t)((MAX_W * ease) / 100UL);
+  }
+  uint32_t ease = (p * p * p) / 10000UL;
+  return (uint8_t)(MAX_W - (MAX_W * ease) / 100UL);
+}
+
+void startRotateGuideSequence(uint32_t now) {
+  applyHudRotation();
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+  tft.fillScreen(C_BG);
+
+  g.sysState       = SYS_ROTATE_GUIDE;
+  g.guidePhase     = GUIDE_SLIDE_OUT;
+  g.phaseStartMs   = now;
+  g.lastFadeDrawMs = 0;
+  g.guidePrevW     = 0;
+  g.lastActivityMs = now;
+}
+
+void stepRotateGuide(uint32_t now) {
+  uint32_t el = now - g.phaseStartMs;
+  switch (g.guidePhase) {
+    case GUIDE_SLIDE_OUT:
+      if (el >= GUIDE_SLIDE_MS) {
+        renderRotateGuideStep(96, (int32_t)g.guidePrevW, g.rightHand ? 1 : 0);
+        g.guidePrevW   = 96;
+        g.guidePhase   = GUIDE_HOLD;
+        g.phaseStartMs = now;
+        break;
+      }
+      if (now - g.lastFadeDrawMs >= 16) {
+        g.lastFadeDrawMs = now;
+        uint8_t w = calcRotateGuideW(GUIDE_SLIDE_OUT, el);
+        if (w != g.guidePrevW) {
+          renderRotateGuideStep((int32_t)w, (int32_t)g.guidePrevW, g.rightHand ? 1 : 0);
+          g.guidePrevW = w;
+        }
+      }
+      break;
+
+    case GUIDE_HOLD:
+      if (el >= GUIDE_HOLD_MS) {
+        g.guidePhase     = GUIDE_SLIDE_IN;
+        g.phaseStartMs   = now;
+        g.lastFadeDrawMs = 0;
+      }
+      break;
+
+    case GUIDE_SLIDE_IN:
+      if (el >= GUIDE_SLIDE_MS) {
+        renderRotateGuideStep(0, (int32_t)g.guidePrevW, g.rightHand ? 1 : 0);
+        g.guidePrevW = 0;
+        enterMainActive(now);
+        setFooter(g.rightHand ? "XOAY: TAY PHAI" : "XOAY: TAY TRAI");
+        break;
+      }
+      if (now - g.lastFadeDrawMs >= 16) {
+        g.lastFadeDrawMs = now;
+        uint8_t w = calcRotateGuideW(GUIDE_SLIDE_IN, el);
+        if (w != g.guidePrevW) {
+          renderRotateGuideStep((int32_t)w, (int32_t)g.guidePrevW, g.rightHand ? 1 : 0);
+          g.guidePrevW = w;
+        }
+      }
+      break;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 8D. GIAO DIỆN CÀI ĐẶT HỆ THỐNG (SYS_SETTINGS - 160x80)
+//     Vào bằng: Rút USB -> Giữ duy nhất 1/3 nút -> Cắm sạc Type-C (PA3 LOW->HIGH)
+// ----------------------------------------------------------------------------
+void drawSettingsLabel(uint8_t idx) {
+  if (idx == 0) tft.print("AOD DAY VOL  ");
+  else if (idx == 1) tft.print("AOD TRE (mV) ");
+  else if (idx == 2) tft.print("TAT TU DONG  ");
+  else if (idx == 3) tft.print("THOI GIAN BST");
+  else if (idx == 4) tft.print("BST NORM (W) ");
+  else if (idx == 5) tft.print("BST MAX (W)  ");
+  else if (idx == 6) tft.print("SMART WATT   ");
+  else if (idx == 7) tft.print("KHOA NHIET   ");
+  else if (idx == 8) tft.print("CHIEU TAY    ");
+  else if (idx == 9) tft.print("MAC DINH     ");
+  else tft.print("LUU & THOAT  ");
+}
+
+void drawSettingsValue(uint8_t idx, uint8_t confirmReset) {
+  char valBuf[10];
+  if (idx == 0) {
+    snprintf(valBuf, sizeof(valBuf), "  %u.%02uV", g.aodFullMv / 1000, (g.aodFullMv % 1000) / 10);
+  } else if (idx == 1) {
+    snprintf(valBuf, sizeof(valBuf), "  %3umV", g.aodFullHystMv);
+  } else if (idx == 2) {
+    snprintf(valBuf, sizeof(valBuf), "   %2us", g.idleOffMs / 1000);
+  } else if (idx == 3) {
+    snprintf(valBuf, sizeof(valBuf), "  %u.%us", g.boostTimeMs / 1000, (g.boostTimeMs % 1000) / 100);
+  } else if (idx == 4) {
+    snprintf(valBuf, sizeof(valBuf), "   %2uW", g.normBoostW);
+  } else if (idx == 5) {
+    snprintf(valBuf, sizeof(valBuf), "   %2uW", g.maxBoostW);
+  } else if (idx == 6) {
+    snprintf(valBuf, sizeof(valBuf), "%s", g.smartWatt ? "    BAT" : "    TAT");
+  } else if (idx == 7) {
+    snprintf(valBuf, sizeof(valBuf), "   %2uC", g.tempLockC);
+  } else if (idx == 8) {
+    snprintf(valBuf, sizeof(valBuf), "%s", g.rightHand ? "   PHAI" : "   TRAI");
+  } else if (idx == 9) {
+    snprintf(valBuf, sizeof(valBuf), "%s", confirmReset != 0 ? " CO! RS" : "  KHONG");
+  } else {
+    snprintf(valBuf, sizeof(valBuf), "  [LUU]");
+  }
+  tft.print(valBuf);
+}
+
+void drawSettingsRow(uint8_t row, uint8_t itemIdx, uint8_t selIdx, uint8_t editing, uint8_t confirmReset) {
+  int16_t ry = 16 + row * 18;
+  bool sel = (itemIdx == selIdx);
+  uint16_t rowBg = sel ? C_PANEL : C_BG;
+  uint16_t borderCol = (editing != 0) ? C_AMBER : C_CYAN;
+
+  if (sel) {
+    tft.fillRoundRect(2, ry, 150, 17, 3, C_PANEL);
+    tft.drawRoundRect(2, ry, 150, 17, 3, borderCol);
+  } else {
+    tft.fillRect(2, ry, 150, 17, C_BG);
+  }
+
+  tft.setTextSize(1);
+  tft.setCursor(5, ry + 5);
+  if (sel) {
+    tft.setTextColor(borderCol, rowBg);
+    tft.print('>');
+  } else {
+    tft.setTextColor(C_MUTED, rowBg);
+    tft.print(' ');
+  }
+
+  tft.setCursor(13, ry + 5);
+  tft.setTextColor(sel ? C_WHITE : C_MUTED, rowBg);
+  drawSettingsLabel(itemIdx);
+
+  if (sel && editing != 0) {
+    tft.fillRect(102, ry + 2, 47, 13, C_AMBER);
+    tft.setTextColor(C_BG, C_AMBER);
+  } else {
+    tft.setTextColor(sel ? C_CYAN : C_WHITE, rowBg);
+  }
+  tft.setCursor(105, ry + 5);
+  drawSettingsValue(itemIdx, confirmReset);
+}
+
+void renderSettingsScreen(uint8_t selIdx, uint8_t scroll, uint8_t editing, uint8_t confirmReset) {
+  char hdrBuf[10];
+  tft.fillScreen(C_BG);
+  tft.fillRect(0, 0, 160, 14, C_PANEL);
+  tft.drawFastHLine(0, 14, 160, C_BORDER);
+
+  tft.setTextSize(1);
+  tft.setCursor(4, 3);
+  if (editing != 0) {
+    tft.setTextColor(C_AMBER, C_PANEL);
+    tft.print("CAI DAT [SUA]");
+  } else {
+    tft.setTextColor(C_CYAN, C_PANEL);
+    tft.print("CAI DAT HE THONG");
+  }
+
+  snprintf(hdrBuf, sizeof(hdrBuf), "%2u/11", selIdx + 1);
+  tft.setTextColor(C_WHITE, C_PANEL);
+  tft.setCursor(126, 3);
+  tft.print(hdrBuf);
+
+  for (uint8_t r = 0; r < 3; r++) {
+    uint8_t item = scroll + r;
+    if (item < SETTING_COUNT) {
+      drawSettingsRow(r, item, selIdx, editing, confirmReset);
+    }
+  }
+
+  tft.drawFastVLine(156, 16, 52, C_BORDER);
+  int16_t thumbY = 16 + (scroll * 37) / 8;
+  tft.fillRect(155, thumbY, 3, 15, (editing != 0) ? C_AMBER : C_CYAN);
+
+  tft.drawFastHLine(0, 69, 160, C_PANEL);
+  tft.setCursor(4, 71);
+  if (editing != 0) {
+    tft.setTextColor(C_AMBER, C_BG);
+    tft.print("-/+:DOI   FIRE:XONG");
+  } else {
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.print("-/+:CHON FIRE:SUA/1.5s");
+  }
+}
+
+void enterSettingsMode(uint32_t now, bool fromSleep) {
+  if (fromSleep) {
+    tft.enableSleep(false);
+    delay(20);
+  }
+  setPwmDuty(0);
+  g.firing = false;
+  g.alertActive = false;
+  applyHudRotation();
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+
+  g.sysState          = SYS_SETTINGS;
+  g.setupIdx          = 0;
+  g.setupScroll       = 0;
+  g.setupEditing      = false;
+  g.setupConfirmReset = false;
+  g.setupWaitRelease  = true;
+  g.setupArmValid     = false;
+  g.entryHoldLock     = false;
+  g.setupFireDownMs   = 0;
+  g.setupAdjRepeatMs  = 0;
+  g.setupAdjLastDir   = 0;
+  g.lastActivityMs    = now;
+  g.setupNeedRedraw   = true;
+  renderSettingsScreen(g.setupIdx, g.setupScroll, 0, 0);
+  g.setupNeedRedraw   = false;
+}
+
+void exitSettingsMode(uint32_t now, bool saveToFlash) {
+  if (saveToFlash) {
+    flushConfigToFlashNow();
+  }
+  g.setupEditing      = false;
+  g.setupConfirmReset = false;
+  g.setupWaitRelease  = false;
+  g.setupArmValid     = false;
+  g.entryHoldLock     = false;
+  g.setupFireDownMs   = 0;
+  g.lastActivityMs    = now;
+  mustReleaseFire     = btnFire.stable;
+  adjState            = (btnLeft.stable || btnRight.stable) ? ADJ_WAIT_BOTH_RELEASE : ADJ_IDLE;
+
+  if (g.usbPresent) {
+    enterChargingAod(now, false);
+  } else {
+    enterMainActive(now);
+    g.smartLastOhm = -1;
+    applySmartAutoWatt(now, true, false);
+    setFooter(saveToFlash ? "DA LUU FLASH!" : "HUY CAI DAT");
+  }
+}
+
+void adjustSettingItem(uint8_t idx, int8_t dir) {
+  if (idx == 0) {
+    int32_t v = (int32_t)g.aodFullMv + (int32_t)dir * 10;
+    g.aodFullMv = (uint16_t)constrain(v, 4150, 4280);
+  } else if (idx == 1) {
+    int32_t v = (int32_t)g.aodFullHystMv + (int32_t)dir * 10;
+    g.aodFullHystMv = (uint16_t)constrain(v, 20, 120);
+  } else if (idx == 2) {
+    int32_t v = (int32_t)g.idleOffMs + (int32_t)dir * 5000L;
+    g.idleOffMs = (uint32_t)constrain(v, 5000L, 60000L);
+  } else if (idx == 3) {
+    int32_t v = (int32_t)g.boostTimeMs + (int32_t)dir * 500L;
+    g.boostTimeMs = (uint32_t)constrain(v, 1000L, 8000L);
+  } else if (idx == 4) {
+    int32_t v = (int32_t)g.normBoostW + (int32_t)dir;
+    g.normBoostW = (uint8_t)constrain(v, 30, 75);
+  } else if (idx == 5) {
+    int32_t v = (int32_t)g.maxBoostW + (int32_t)dir;
+    g.maxBoostW = (uint8_t)constrain(v, 40, 90);
+  } else if (idx == 6) {
+    g.smartWatt = !g.smartWatt;
+    g.smartLastOhm = -1;
+  } else if (idx == 7) {
+    int32_t v = (int32_t)g.tempLockC + (int32_t)dir;
+    g.tempLockC = (uint8_t)constrain(v, 50, 70);
+  } else if (idx == 8) {
+    g.rightHand = !g.rightHand;
+    applyHudRotation();
+  } else if (idx == 9) {
+    g.setupConfirmReset = !g.setupConfirmReset;
+  }
+  g.setupNeedRedraw = true;
+}
+
+void stepSettingsInput(uint32_t now) {
+  if (g.setupWaitRelease) {
+    if (!btnFire.stable && !btnLeft.stable && !btnRight.stable) {
+      g.setupWaitRelease = false;
+      g.setupFireDownMs  = 0;
+    }
+    return;
+  }
+
+  if (btnFire.stable || btnLeft.stable || btnRight.stable) {
+    g.lastActivityMs = now;
+  }
+
+  if (btnFire.pressedEdge) {
+    if (g.setupEditing) {
+      g.setupFireDownMs = 0;
+      if (g.setupIdx == 9 && g.setupConfirmReset) {
+        applyFactorySettingsDefaults();
+        applyHudRotation();
+        g.setupConfirmReset = false;
+      }
+      g.setupEditing = false;
+      g.setupNeedRedraw = true;
+    } else {
+      g.setupFireDownMs = now;
+    }
+  } else if (btnFire.stable && !g.setupEditing && g.setupFireDownMs != 0) {
+    if (now - g.setupFireDownMs >= SETTINGS_SAVE_HOLD_MS) {
+      exitSettingsMode(now, true);
+      return;
+    }
+  } else if (!btnFire.stable && !g.setupEditing && g.setupFireDownMs != 0) {
+    g.setupFireDownMs = 0;
+    if (g.setupIdx == 10) {
+      exitSettingsMode(now, true);
+      return;
+    }
+    g.setupEditing = true;
+    g.setupConfirmReset = false;
+    g.setupNeedRedraw = true;
+  }
+
+  bool L = btnLeft.stable;
+  bool R = btnRight.stable;
+  if (L ^ R) {
+    int8_t dir = adjDirForPin(L);
+    bool trigger = btnLeft.pressedEdge || btnRight.pressedEdge;
+    if (!trigger && dir == g.setupAdjLastDir && (int32_t)(now - g.setupAdjRepeatMs) >= 0) {
+      trigger = true;
+      g.setupAdjRepeatMs = now + 100;
+    } else if (trigger) {
+      g.setupAdjLastDir = dir;
+      g.setupAdjRepeatMs = now + 380;
+    }
+
+    if (trigger) {
+      if (g.setupEditing) {
+        adjustSettingItem(g.setupIdx, dir);
+      } else {
+        int8_t delta = (dir < 0) ? 1 : -1;
+        g.setupIdx = (uint8_t)(((int)g.setupIdx + delta + SETTING_COUNT) % SETTING_COUNT);
+        if (g.setupIdx < g.setupScroll) g.setupScroll = g.setupIdx;
+        if (g.setupIdx >= g.setupScroll + 3) g.setupScroll = (uint8_t)(g.setupIdx - 2);
+        g.setupNeedRedraw = true;
+      }
+    }
+  } else {
+    g.setupAdjLastDir = 0;
+  }
+
+  if (g.setupNeedRedraw) {
+    renderSettingsScreen(g.setupIdx, g.setupScroll, g.setupEditing ? 1 : 0, g.setupConfirmReset ? 1 : 0);
+    g.setupNeedRedraw = false;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 9. SETUP & LOOP CHÍNH
+// ----------------------------------------------------------------------------
+void setup() {
+  pinMode(PIN_PWM_FIRE, INPUT_PULLDOWN);
+  pinMode(PIN_PWR_LATCH, OUTPUT);
+  digitalWrite(PIN_PWR_LATCH, HIGH);
+
+  bool wasWdtReset = IWatchdog.isReset(true);
+
+  pinMode(PIN_AUX_PA4, OUTPUT);
+  digitalWrite(PIN_AUX_PA4, LOW);
+  pinMode(PIN_USB_MIRROR, OUTPUT);
+
+  pinMode(PIN_BTN_FIRE, INPUT_PULLUP);
+  pinMode(PIN_BTN_LEFT, INPUT_PULLUP);
+  pinMode(PIN_BTN_RIGHT, INPUT_PULLUP);
+  pinMode(PIN_USB_VBUS, INPUT);
+  pinMode(PIN_CHG_STAT, INPUT_PULLUP);
+  pinMode(PIN_OHM_BIAS, OUTPUT);
+  digitalWrite(PIN_OHM_BIAS, LOW);
+  pinMode(PIN_OHM_SINK, INPUT);
+
+  pinMode(PIN_LCD_BL, OUTPUT);
+  analogWrite(PIN_LCD_BL, BL_ACTIVE_LEVEL);
+  analogReadResolution(12);
+
+  loadConfigFromFlash();
+  if (wasWdtReset) {
+    setFooter("WDT SAFE!");
+  }
+
+  SPI.setMOSI(TFT_MOSI);
+  SPI.setSCLK(TFT_SCK);
+  tft.initR(INITR_MINI160x80_PLUGIN);
+  tft.setSPISpeed(16000000);
+  pinMode(PIN_ADC_PA6, INPUT);
+  tft.setRotation(g.rightHand ? 3 : 1);
+
+  tim2Fire = new HardwareTimer(TIM2);
+  tim2Fire->setPrescaleFactor(32);
+  tim2Fire->setOverflow(100, TICK_FORMAT);
+  tim2Fire->setMode(2, TIMER_OUTPUT_COMPARE_PWM1, PIN_PWM_FIRE);
+  setPwmDuty(0);
+  tim2Fire->resume();
+
+  g.vBatMv = readBatteryMv();
+  g.battPct = calcBattPctHyst(g.vBatMv, 0, false);
+  g.aodFull = (g.vBatMv >= g.aodFullMv);
+  g.tempC = readNtcTempC();
+  g.coilMilliOhm = measureCoilMilliOhm(false);
+  applySmartAutoWatt(millis(), true, false);
+
+  bool usbBoot = (digitalRead(PIN_USB_VBUS) == HIGH);
+  g.usbPresent = usbBoot;
+  g.usbWasUnplugged = !usbBoot;
+  g.usbLowSinceMs = usbBoot ? 0 : millis();
+
+  if (digitalRead(PIN_BTN_FIRE) == LOW) mustReleaseFire = true;
+  if (digitalRead(PIN_BTN_LEFT) == LOW || digitalRead(PIN_BTN_RIGHT) == LOW) {
+    adjState = ADJ_WAIT_BOTH_RELEASE;
+  }
+  uint8_t bootHeld = (digitalRead(PIN_BTN_FIRE) == LOW ? 1 : 0) +
+                     (digitalRead(PIN_BTN_LEFT) == LOW ? 1 : 0) +
+                     (digitalRead(PIN_BTN_RIGHT) == LOW ? 1 : 0);
+  if (!usbBoot && bootHeld == 1) {
+    g.setupArmValid = true;
+    g.entryHoldLock = true;
+  }
+
+  startStartupSequence(millis(), false);
+  IWatchdog.begin(2500000);
+}
+
+void loop() {
+  static uint32_t lastScanMs = 0;
+  static uint32_t lastFastSensorMs = 0;
+  static uint32_t lastIdleOhmMs = 0;
+  static uint32_t lastFireAnimMs = 0;
+  static uint32_t lowBatIdleStartMs = 0;
+
+  IWatchdog.reload();
+  uint32_t now = millis();
+
+  if (g.sysState == SYS_ACTIVE && g.alertActive && ((int32_t)(now - g.alertUntilMs) >= 0)) {
+    dismissAlertIfAny();
+  }
+
+  if (now - lastScanMs >= 5) {
+    lastScanMs = now;
+    updateButton(btnFire, now);
+    updateButton(btnLeft, now);
+    updateButton(btnRight, now);
+
+    uint8_t heldCount = (btnFire.stable ? 1 : 0) + (btnLeft.stable ? 1 : 0) + (btnRight.stable ? 1 : 0);
+    if (heldCount == 0) {
+      g.setupArmValid = false;
+      g.entryHoldLock = false;
+    } else if (heldCount > 1) {
+      g.setupArmValid = false;
+    }
+
+    if (!g.entryHoldLock && !btnFire.stable) mustReleaseFire = false;
+
+    if (btnFire.stable || btnLeft.stable || btnRight.stable) {
+      g.lastActivityMs = now;
+    }
+
+    if (g.sysState == SYS_SETTINGS) {
+      stepSettingsInput(now);
+    }
+    else if (g.sysState == SYS_SLEEP) {
+      if (btnFire.pressedEdge || btnLeft.pressedEdge || btnRight.pressedEdge) {
+        if (!g.usbPresent && heldCount == 1 && g.usbWasUnplugged) {
+          g.setupArmValid = true;
+          g.entryHoldLock = true;
+        }
+        if (btnFire.stable) mustReleaseFire = true;
+        if (btnLeft.stable || btnRight.stable) adjState = ADJ_WAIT_BOTH_RELEASE;
+        startStartupSequence(now, true);
+      }
+    }
+    else if (g.sysState == SYS_CHARGING_AOD) {
+      if (btnFire.pressedEdge || btnLeft.pressedEdge || btnRight.pressedEdge) {
+        if (!g.usbPresent && heldCount == 1 && g.usbWasUnplugged) {
+          g.setupArmValid = true;
+          g.entryHoldLock = true;
+        }
+        if (btnFire.stable) mustReleaseFire = true;
+        if (btnLeft.stable || btnRight.stable) adjState = ADJ_WAIT_BOTH_RELEASE;
+        startStartupSequence(now, false);
+      }
+    }
+    else if (g.sysState == SYS_STARTUP) {
+      if (btnLeft.stable || btnRight.stable) {
+        adjState = ADJ_WAIT_BOTH_RELEASE;
+      }
+      if (btnFire.pressedEdge && !mustReleaseFire && !g.entryHoldLock) {
+        mustReleaseFire = true;
+        enterMainActive(now);
+      }
+    }
+    else if (g.sysState == SYS_SHUTDOWN) {
+      if (btnFire.pressedEdge || btnLeft.pressedEdge || btnRight.pressedEdge) {
+        if (!g.usbPresent && heldCount == 1 && g.usbWasUnplugged) {
+          g.setupArmValid = true;
+          g.entryHoldLock = true;
+        }
+        if (btnFire.stable) mustReleaseFire = true;
+        if (btnLeft.stable || btnRight.stable) adjState = ADJ_WAIT_BOTH_RELEASE;
+        enterMainActive(now);
+      }
+    }
+    else if (g.sysState == SYS_ROTATE_GUIDE) {
+      if (!btnLeft.stable && !btnRight.stable) adjState = ADJ_IDLE;
+      if (btnFire.pressedEdge && !mustReleaseFire) {
+        mustReleaseFire = true;
+        enterMainActive(now);
+        setFooter(g.rightHand ? "XOAY: TAY PHAI" : "XOAY: TAY TRAI");
+      }
+    }
+    else {
+      if (btnFire.stable || btnLeft.stable || btnRight.stable) {
+        g.lastActivityMs = now;
+      }
+
+      if (btnFire.pressedEdge && !mustReleaseFire && !g.entryHoldLock) {
+        mustReleaseFire = true;
+        g.lastActivityMs = now;
+
+        if (g.alertActive) {
+          dismissAlertIfAny();
+        } else if (g.firing) {
+          stopFiring("STOPPED");
+        } else {
+          g.coilMilliOhm = measureCoilMilliOhm(true);
+          CoilStatus cst = classifyCoil(g.coilMilliOhm);
+
+          if (g.overheatLock || g.tempC >= g.tempLockC) {
+            g.overheatLock = true;
+            setFooter("HOT >= LOCK C!");
+            showAlertPopup("QUA NHIET!", "MOSFET QUA NHIET, CHO NGUOI", C_RED);
+          } else if (g.vBatMv < VBAT_START_MIN) {
+            setFooter("LOW BATTERY!");
+            showAlertPopup("PIN YEU!", "V_BAT < 3.15V, HAY SAC PIN", C_YELLOW);
+          } else if (cst == COIL_OPEN) {
+            setFooter("KHONG CO TRO!");
+            showAlertPopup("NO LOAD!", "KHONG CO TRO / HO MACH", C_YELLOW);
+          } else if (cst == COIL_OVER) {
+            char msg[26];
+            int32_t mohm = g.coilMilliOhm;
+            int32_t wPart = mohm / 1000;
+            if (wPart > 99) wPart = 99;
+            int32_t fPart = (mohm % 1000) / 10;
+            uint8_t k = 0;
+            const char *pfx = "DO DUOC ";
+            while (pfx[k] != '\0') { msg[k] = pfx[k]; k++; }
+            if (wPart >= 10) msg[k++] = (char)('0' + (wPart / 10));
+            msg[k++] = (char)('0' + (wPart % 10));
+            msg[k++] = '.';
+            msg[k++] = (char)('0' + (fPart / 10));
+            msg[k++] = (char)('0' + (fPart % 10));
+            const char *sfx = "R (>2.60R)";
+            uint8_t s = 0;
+            while (sfx[s] != '\0') msg[k++] = sfx[s++];
+            msg[k] = '\0';
+            setFooter("QUA TRO >2.60R!");
+            showAlertPopup("QUA TRO!", msg, C_AMBER);
+          } else if (cst == COIL_SHORT) {
+            setFooter("NGAN MACH!");
+            showAlertPopup("NGAN MACH!", g.workMode == MODE_MAX ? "TRO < 0.095 OHM" : "TRO < 0.140 OHM", C_RED);
+          } else {
+            g.firing = true;
+            g.fireStartMs = now;
+            g.lastOhmCheckMs = now;
+
+            // Khởi tạo mốc đo nội trở pin PA5 lúc bắt đầu kéo tải
+            g.vBatBaseMv = g.vBatMv;
+            g.vBatStopMv = g.vBatMv;
+            g.batIrValid = true;
+            g.batIrMohm  = 0;
+
+            uint8_t targetW = activeBoostWatts();
+            uint8_t initDuty = computeTargetDuty(targetW);
+            setPwmDuty(initDuty);
+
+            uint32_t v = g.vBatMv, r = max((uint32_t)g.coilMilliOhm, 80UL);
+            g.estPowerMw = ((v * v) / r) * initDuty / 100UL;
+            g.estCurrentMa = ((v * 1000UL) / r) * initDuty / 100UL;
+            g.irRefCurrentMa = max(g.estCurrentMa, 200UL);
+            g.dirtyTop = g.dirtyHero = g.dirtyBar = g.dirtyFooter = true;
+          }
+        }
+      }
+
+      bool L = btnLeft.stable;
+      bool R = btnRight.stable;
+
+      switch (adjState) {
+        case ADJ_IDLE:
+          if (L || R) {
+            g.lastActivityMs = now;
+            if (g.alertActive) {
+              dismissAlertIfAny();
+              adjState = ADJ_WAIT_BOTH_RELEASE;
+            } else if (L && R) {
+              if (g.firing) {
+                setFooter("TAT DOT TRUOC!");
+                adjState = ADJ_WAIT_BOTH_RELEASE;
+              } else {
+                adjTimerMs = now;
+                adjState = ADJ_BOTH_HOLD;
+              }
+            } else {
+              adjPendingDir = adjDirForPin(L);
+              adjTimerMs = now;
+              adjState = ADJ_PENDING_SINGLE;
+            }
+          }
+          break;
+
+        case ADJ_PENDING_SINGLE:
+          g.lastActivityMs = now;
+          if (L && R) {
+            if (g.firing) {
+              setFooter("TAT DOT TRUOC!");
+              adjState = ADJ_WAIT_BOTH_RELEASE;
+            } else {
+              adjTimerMs = now;
+              adjState = ADJ_BOTH_HOLD;
+            }
+          } else if (!L && !R) {
+            applyWattStep(adjPendingDir, now);
+            adjState = ADJ_IDLE;
+          } else if ((int32_t)(now - adjTimerMs) >= (int32_t)COMBO_WINDOW_MS) {
+            applyWattStep(adjPendingDir, now);
+            adjTimerMs = now + REPEAT_DELAY_MS;
+            adjState = ADJ_SINGLE_HOLD;
+          }
+          break;
+
+        case ADJ_SINGLE_HOLD:
+          g.lastActivityMs = now;
+          if (!L && !R) {
+            adjState = ADJ_IDLE;
+          } else if (L && R) {
+            adjState = ADJ_WAIT_BOTH_RELEASE;
+          } else if ((int32_t)(now - adjTimerMs) >= 0) {
+            adjTimerMs = now + REPEAT_RATE_MS;
+            applyWattStep(adjPendingDir, now);
+          }
+          break;
+
+        case ADJ_BOTH_HOLD:
+          g.lastActivityMs = now;
+          if (g.firing) {
+            setFooter("TAT DOT TRUOC!");
+            adjState = ADJ_WAIT_BOTH_RELEASE;
+          } else if (!L || !R) {
+            // Nhả trước 1.5s -> Đổi chế độ NORM <-> MAX như cũ
+            g.workMode = (g.workMode == MODE_NORM) ? MODE_MAX : MODE_NORM;
+            markConfigDirty(now);
+            setFooter(g.workMode == MODE_MAX ? "MODE: MAX" : "MODE: NORM");
+            g.smartLastOhm = -1;
+            applySmartAutoWatt(now, true, true);
+            g.dirtyTop = g.dirtyHero = g.dirtyBar = g.dirtyFooter = true;
+            adjState = (L || R) ? ADJ_WAIT_BOTH_RELEASE : ADJ_IDLE;
+          } else if ((int32_t)(now - adjTimerMs) >= (int32_t)ROTATE_HOLD_MS) {
+            // Giữ đủ 1.5s -> Xoay màn hình 180 độ + đảo 2 nút + hiện màn hướng dẫn
+            g.rightHand = !g.rightHand;
+            markConfigDirty(now);
+            startRotateGuideSequence(now);
+            adjState = ADJ_WAIT_BOTH_RELEASE;
+          }
+          break;
+
+        case ADJ_WAIT_BOTH_RELEASE:
+          if (!L && !R) adjState = ADJ_IDLE;
+          break;
+      }
+    }
+  }
+
+  if (now - lastFastSensorMs >= 80) {
+    lastFastSensorMs = now;
+
+    bool prevUsb = g.usbPresent;
+    bool usb = (digitalRead(PIN_USB_VBUS) == HIGH);
+    bool chg = (digitalRead(PIN_CHG_STAT) == LOW);
+    digitalWrite(PIN_USB_MIRROR, usb ? LOW : HIGH);
+
+    if (!usb) {
+      if (g.usbLowSinceMs == 0) g.usbLowSinceMs = now;
+      if (now - g.usbLowSinceMs >= 160) g.usbWasUnplugged = true;
+    } else {
+      g.usbLowSinceMs = 0;
+    }
+
+    if (usb != g.usbPresent || chg != g.chargingActive) {
+      g.usbPresent = usb;
+      g.chargingActive = chg;
+      g.dirtyTop = true;
+    }
+
+    uint8_t heldNow = (btnFire.stable ? 1 : 0) + (btnLeft.stable ? 1 : 0) + (btnRight.stable ? 1 : 0);
+    if (!prevUsb && usb) {
+      if (g.sysState != SYS_SETTINGS && g.usbWasUnplugged && g.setupArmValid && heldNow == 1) {
+        g.usbWasUnplugged = false;
+        enterSettingsMode(now, g.sysState == SYS_SLEEP);
+      } else {
+        g.usbWasUnplugged = false;
+      }
+    } else if (usb) {
+      g.usbWasUnplugged = false;
+    }
+
+    uint16_t vNew = readBatteryMv();
+    bool wasAodFull = g.aodFull;
+    bool isAodFull = updateAodFullState(vNew);
+    if (wasAodFull && !isAodFull) {
+      g.aodBreathStartMs = now;
+    }
+    uint8_t pNew = calcBattPctHyst(vNew, g.battPct, g.chargingActive);
+    if (g.sysState == SYS_CHARGING_AOD && isAodFull) {
+      pNew = 100;
+    }
+    uint8_t tNew = readNtcTempC();
+    if (abs((int)vNew - (int)g.vBatMv) >= 25 || pNew != g.battPct) {
+      g.dirtyTop = true;
+      g.dirtyHero = true;
+    }
+    if (tNew != g.tempC) g.dirtyTop = true;
+
+    g.vBatMv = vNew;
+    g.battPct = pNew;
+    g.tempC = tNew;
+    if (g.tempC >= g.tempLockC) g.overheatLock = true;
+    else if (g.tempC <= TEMP_UNLOCK_C) g.overheatLock = false;
+
+    if (g.sysState == SYS_SLEEP && g.usbPresent) {
+      enterChargingAod(now, true);
+    }
+
+    if (g.firing) {
+      g.lastActivityMs = now;
+      uint16_t loadMin = (g.workMode == MODE_MAX) ? VBAT_LOAD_MIN_MAX : VBAT_LOAD_MIN_NORM;
+      uint32_t recheckMs = (g.workMode == MODE_MAX) ? 450 : 900;
+
+      if (g.overheatLock) {
+        stopFiring("HOT CUT!");
+        showAlertPopup("QUA NHIET!", "MOSFET QUA NHIET - TU NGAT", C_RED);
+      } else if (g.vBatMv < loadMin) {
+        stopFiring("LOW BAT CUT!");
+        showAlertPopup("PIN SUT AP!", "V_BAT QUA THAP KHI TAI", C_YELLOW);
+      } else if (now - g.lastOhmCheckMs >= recheckMs) {
+        g.lastOhmCheckMs = now;
+        g.coilMilliOhm = measureCoilMilliOhm(true);
+        CoilStatus cst = classifyCoil(g.coilMilliOhm);
+        if (cst == COIL_OPEN) {
+          stopFiring("NO LOAD!");
+          showAlertPopup("MAT TAI!", "MAT KET NOI DIEN TRO", C_YELLOW);
+        } else if (cst == COIL_OVER) {
+          stopFiring("QUA TRO!");
+          showAlertPopup("QUA TRO!", "TRO VUOT MUC 2.60 OHM", C_AMBER);
+        } else if (cst == COIL_SHORT) {
+          stopFiring("SHORT CUT!");
+          showAlertPopup("NGAN MACH!", "PHAT HIEN CHAP TAI", C_RED);
+        }
+      }
+
+      if (g.firing) {
+        bool inBoost = (now - g.fireStartMs < g.boostTimeMs);
+        uint8_t targetW = inBoost ? activeBoostWatts() : activeHoldWatts();
+        uint8_t duty = computeTargetDuty(targetW);
+        setPwmDuty(duty);
+
+        uint32_t v = g.vBatMv, r = max((uint32_t)g.coilMilliOhm, 80UL);
+        g.estPowerMw = ((v * v) / r) * duty / 100UL;
+        g.estCurrentMa = ((v * 1000UL) / r) * duty / 100UL;
+
+        // Cập nhật nội trở pin tăng dần khi V_BAT (PA5) sụt áp dưới tải: +xx mohm
+        g.vBatStopMv = g.vBatMv;
+        if (g.estCurrentMa >= 200UL) {
+          g.irRefCurrentMa = g.estCurrentMa;
+        }
+        int32_t dropMv = (int32_t)g.vBatBaseMv - (int32_t)g.vBatMv;
+        int32_t nextIr = (dropMv * 1000L) / (int32_t)max(g.irRefCurrentMa, 200UL);
+        nextIr = constrain(nextIr, -999L, 999L);
+        if (nextIr != g.batIrMohm) {
+          g.batIrMohm = nextIr;
+          g.dirtyFooter = true;
+        }
+      }
+    } else {
+      // Đã ngắt tải: tính nội trở hồi áp từ độ tăng áp (V_now - V_stop) -> -xx mohm
+      if (g.batIrValid && g.irRefCurrentMa >= 200UL) {
+        int32_t recMv = (int32_t)g.vBatMv - (int32_t)g.vBatStopMv;
+        int32_t nextIr = -(recMv * 1000L) / (int32_t)g.irRefCurrentMa;
+        nextIr = constrain(nextIr, -999L, 999L);
+        if (nextIr != g.batIrMohm) {
+          g.batIrMohm = nextIr;
+          g.dirtyFooter = true;
+        }
+      }
+
+      if (g.sysState != SYS_CHARGING_AOD && g.sysState != SYS_SETTINGS && !g.usbPresent && g.vBatMv < VBAT_IDLE_SHUTDOWN) {
+        if (lowBatIdleStartMs == 0) lowBatIdleStartMs = now;
+        else if (now - lowBatIdleStartMs >= 5000) {
+          analogWrite(PIN_LCD_BL, 0);
+          tft.enableSleep(true);
+          digitalWrite(PIN_PWR_LATCH, LOW);
+        }
+      } else {
+        lowBatIdleStartMs = 0;
+      }
+    }
+  }
+
+  if (g.sysState == SYS_ACTIVE && !g.firing && !g.alertActive && (now - lastIdleOhmMs >= 350)) {
+    lastIdleOhmMs = now;
+    int32_t rNew = measureCoilMilliOhm(true);
+    CoilStatus oldSt = classifyCoil(g.coilMilliOhm);
+    CoilStatus newSt = classifyCoil(rNew);
+    if (oldSt != newSt) {
+      g.coilMilliOhm = rNew;
+      g.dirtyHero = true;
+      if (newSt == COIL_OK) applySmartAutoWatt(now, true, true);
+      else g.smartLastOhm = -1;
+    } else if (newSt == COIL_OK) {
+      int32_t hyst = (g.coilMilliOhm > 1500) ? (g.coilMilliOhm * 3 / 100) : 30;
+      if (abs(rNew - g.coilMilliOhm) > hyst) {
+        g.coilMilliOhm = rNew;
+        g.dirtyHero = true;
+      }
+      applySmartAutoWatt(now, false, true);
+    } else if (newSt == COIL_OVER && abs(rNew - g.coilMilliOhm) >= 50) {
+      g.coilMilliOhm = rNew;
+      g.dirtyHero = true;
+      g.smartLastOhm = -1;
+    }
+  }
+
+  flushConfigToFlashIfReady(now);
+
+  if (g.sysState == SYS_STARTUP) {
+    stepStartupAnimation(now);
+  } else if (g.sysState == SYS_SHUTDOWN) {
+    stepShutdownAnimation(now);
+  } else if (g.sysState == SYS_CHARGING_AOD) {
+    stepChargingAod(now);
+  } else if (g.sysState == SYS_ROTATE_GUIDE) {
+    stepRotateGuide(now);
+  } else if (g.sysState == SYS_SETTINGS) {
+    bool anyHeld = (btnFire.stable || btnLeft.stable || btnRight.stable);
+    if (!anyHeld && (now - g.lastActivityMs >= SETTINGS_IDLE_EXIT_MS)) {
+      exitSettingsMode(now, false);
+    }
+  } else if (g.sysState == SYS_ACTIVE) {
+    bool anyHeld = (btnFire.stable || btnLeft.stable || btnRight.stable);
+    if (!g.firing && !g.alertActive && !anyHeld && (now - g.lastActivityMs >= g.idleOffMs)) {
+      startShutdownSequence(now);
+    } else {
+      if (g.firing && !g.alertActive && (now - lastFireAnimMs >= 100)) {
+        lastFireAnimMs = now;
+        g.dirtyTop = g.dirtyHero = g.dirtyBar = g.dirtyFooter = true;
+      }
+      renderHudIfDirty();
+    }
+  }
+}
